@@ -9,6 +9,8 @@ import os
 import socket
 from dataclasses import dataclass, field
 
+from app.env_file import load_env_file
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default)
@@ -60,6 +62,18 @@ class Settings:
     log_tail_bytes: int = field(
         default_factory=lambda: _env_int("ZIDANE_LOG_TAIL_BYTES", 65536))
 
+    # --- this process's own log ------------------------------------------
+    # Distinct from the settings above, which govern *task* logs. The service always
+    # writes to stdout; app_log_file adds a rotating copy on disk. Empty disables it.
+    app_log_file: str = field(
+        default_factory=lambda: _env("ZIDANE_LOG_FILE", "logs/backend.log"))
+    # Empty means "DEBUG when ZIDANE_DEBUG is set, INFO otherwise".
+    app_log_level: str = field(default_factory=lambda: _env("ZIDANE_LOG_LEVEL"))
+    app_log_max_mb: int = field(default_factory=lambda: _env_int("ZIDANE_LOG_MAX_MB", 50))
+    # Total files kept, current one included: 5 x 50MB caps the log at 250MB.
+    app_log_file_count: int = field(
+        default_factory=lambda: _env_int("ZIDANE_LOG_FILE_COUNT", 5))
+
     # --- auth -----------------------------------------------------------
     jwt_secret: str = field(
         default_factory=lambda: _env("ZIDANE_JWT_SECRET", "dev-insecure-secret"))
@@ -71,6 +85,16 @@ class Settings:
     refresh_token_ttl: int = field(
         default_factory=lambda: _env_int("ZIDANE_REFRESH_TOKEN_TTL", 2592000))
     master_key: str = field(default_factory=lambda: _env("ZIDANE_MASTER_KEY"))
+    # Public sign-up. Each account created this way gets its own org, which is the
+    # isolation boundary for every resource — see docs/design/01-data-model.md §1.
+    allow_signup: bool = field(
+        default_factory=lambda: _env_bool("ZIDANE_ALLOW_SIGNUP", True))
+
+    # Refuse to start rather than fall back to in-memory when Mongo is configured but
+    # unreachable. Off by default (degrading is deliberate — see Infrastructure), on for
+    # `make run`, where silently losing every account on restart is the worse outcome.
+    require_mongo: bool = field(
+        default_factory=lambda: _env_bool("ZIDANE_REQUIRE_MONGO", False))
 
     # --- scheduling -----------------------------------------------------
     heartbeat_interval: int = field(
@@ -129,6 +153,9 @@ _settings: Settings | None = None
 def get_settings() -> Settings:
     global _settings
     if _settings is None:
+        # Before the fields read os.environ, not after — a dataclass default_factory
+        # runs at construction time.
+        load_env_file()
         _settings = Settings()
     return _settings
 

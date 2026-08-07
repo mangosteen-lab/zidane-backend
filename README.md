@@ -15,13 +15,91 @@ make infra-up        # mongo + redis via docker compose (host ports 17017 / 1707
 make integration     # the suite that needs them; skips itself if they are down
 make e2e             # real backend + two real agents + a real workflow
 make check-all       # lint + unit + integration + e2e
-make run             # dev server on :17001
+make run             # dev server on :17001, persisting to Mongo
+make run-ephemeral   # dev server on :17001, in-memory (nothing survives a restart)
 ```
 
-Every backing service is optional. With no `ZIDANE_MONGO_URI`, repositories keep state in
-memory; with no `ZIDANE_REDIS_URL`, the process runs single-replica. That is what lets the
-whole suite run with zero infrastructure — and it is a first-class code path, not a test
-double, so the tests exercise the same logic the server does.
+Redis stays optional: without `ZIDANE_REDIS_URL` the process runs single-replica. Mongo is
+optional in the code too — that in-memory fallback is what lets the whole suite run with
+zero infrastructure, and it is a first-class code path, not a test double — but `make run`
+now opts into Mongo, because accounts that vanish on restart are nobody's idea of a dev
+loop. See below.
+
+## Configuration and `.env`
+
+Settings come from the environment, and `.env` (git-ignored) sits in front of it. Copy
+`.env.example` — or just run `make run`, which creates `.env` from it on first use.
+
+**Precedence: the shell beats `.env`.** A one-off `ZIDANE_SKILL_POLICY=strict make run`
+works without editing anything. `ZIDANE_ENV_FILE` points at a different file, and
+`ZIDANE_ENV_FILE=` (empty) ignores dotenv entirely — which is what `make test` and the E2E
+harness do, so what you put in `.env` can never change what they assert.
+
+## Storage: `make run` persists
+
+`make run` now starts against MongoDB (`mongodb://127.0.0.1:17017` out of `.env.example`),
+because with no `ZIDANE_MONGO_URI` every repository keeps state in a dict and **a sign-up
+does not survive a restart**.
+
+```bash
+make infra-up      # mongo + redis on 17017 / 17079
+make run           # creates .env on first use, then persists to Mongo
+make run-ephemeral # the old behaviour: in-memory, no Mongo needed
+```
+
+`.env.example` also sets `ZIDANE_REQUIRE_MONGO=1`, which makes an unreachable Mongo fatal
+instead of a silent fall back to memory. The fallback is deliberate for tests and demos,
+but on a server someone is about to create accounts in, it means losing them at the next
+restart with only a log line to explain why. Unset it for the degraded-but-running
+behaviour; `GET /healthz` always reports what actually connected.
+
+The in-memory path remains a first-class code path: `make test` runs the whole unit suite
+with zero infrastructure.
+
+## Accounts and tenancy
+
+`POST /api/v1/auth/signup` is public and creates **an org plus its owner**, then signs the
+new account in. One account = one org = one tenant: `org_id` is on every record, every list
+query filters on it, and every fetch-by-id compares it, so an account never sees another's
+agents, workflows, executions, scripts, hubs or logs. `tests/test_tenancy.py` drives two
+real accounts through the app and asserts that, by listing *and* by guessing ids.
+
+An owner can invite others into their org with `POST /users`; those users share everything
+in it. That is the multi-seat case, not the default.
+
+Two consequences worth knowing:
+
+- **Email is unique globally, not per org.** Sign-in takes an address and no org, so a
+  duplicate would be an account nobody could reach. Both sign-up and `POST /users` return
+  409 rather than create one.
+- **`/metrics` is authenticated and org-scoped.** `zidane_agent_slots` is labelled with
+  agent names, so an open endpoint would list every account's machines. Process-level
+  gauges stay deployment-wide. Scrape with a user token in `X-Zidane-Token`.
+
+Set `ZIDANE_ALLOW_SIGNUP=0` to close public sign-up; the web login page then hides its
+link, and the endpoint returns 403. `ZIDANE_BOOTSTRAP_EMAIL`/`_PASSWORD` still seed a
+first owner on an empty install, which is the way in when sign-up is off.
+
+## Service log
+
+The process always logs to stdout, and by default also to a rotating file:
+
+| Variable | Default | |
+| --- | --- | --- |
+| `ZIDANE_LOG_FILE` | `logs/backend.log` | empty disables the file; stdout stays |
+| `ZIDANE_LOG_LEVEL` | `INFO` | `DEBUG` when `ZIDANE_DEBUG=1` and this is unset |
+| `ZIDANE_LOG_MAX_MB` | `50` | rotate past this size |
+| `ZIDANE_LOG_FILE_COUNT` | `5` | files kept, live one included → 250MB ceiling |
+
+Records are JSON (plain text under `ZIDANE_DEBUG`), and uvicorn's own loggers are folded
+into the same file so startup and error lines are not split across two places. Don't
+confuse these with `ZIDANE_LOG_DIR` and friends, which govern *task* logs — the output of
+scripts the agents run.
+
+Two caveats. `RotatingFileHandler` is not multi-process safe: under `make run` (uvicorn
+`--reload`) or several replicas on one host, give each process its own `ZIDANE_LOG_FILE`,
+or rely on stdout. And in a container, prefer stdout with the docker log driver —
+`docker-compose.yml` sets `max-size: 50m, max-file: 5` to match.
 
 ## Layout
 
@@ -83,7 +161,8 @@ error*, not a runtime race.
 | Slot-based capacity, label matching, placement ranking | working |
 | Execution engine: parallel steps, lazy `for_each`, conditions, step + execution retry | working |
 | Notifications: script, email and webhook channels | working |
-| Config-maps, envelope encryption at rest, agent-side redaction | working |
+| Config-maps, agent-side redaction | working |
+| Envelope encryption at rest | **LLM API keys only** — config-map secret values are stored in the clear; see Known limitations |
 | Log stores: disk (tested), S3/GCS/Azure (implemented), SSE live tail, server-side grep | working |
 | Hubs: git import/export, GitHub + folder providers, multi-hub resolution, webhook | working |
 | Skills: SKILL.md parsing, LLM compiler with plan cache, validation gauntlet, approval gate | working |
@@ -106,6 +185,13 @@ error*, not a runtime race.
   `azure-storage-blob`) and have no integration test; disk is the tested path.
 - **Dynamic skills** (`mode: dynamic`) parse and store but do not dispatch — only
   `mode: compiled` runs.
+- **Config-map secret values are not encrypted at rest.** `Vault` is wired into LLM API
+  keys only (`llm_config.upsert`); `ConfigMapRepository` stores `entry.value` as given, so
+  a secret is plaintext in Mongo. Everything *around* it works as designed — the value is
+  never returned by any read API (`has_value` only), git export writes a placeholder, and
+  the agent redacts it from logs — so the exposure is limited to database access. D7 in
+  `docs/design/00-overview.md` describes the intended behaviour; the write path has not
+  been implemented.
 - **KMS key wrapping** (`aws-kms`/`gcp-kms`/`vault`) is not implemented; envelope
-  encryption uses `ZIDANE_MASTER_KEY`. Without that variable, secrets are stored as
-  `v: 0` plaintext and every write logs a warning.
+  encryption of LLM keys uses `ZIDANE_MASTER_KEY`. Without that variable, they are stored
+  as `v: 0` plaintext and every write logs a warning.

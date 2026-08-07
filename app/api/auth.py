@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends
@@ -15,12 +16,20 @@ from app.api.deps import (
 from app.core.auth import TokenError
 from app.dependencies import Container
 
+logger = logging.getLogger("zidane.auth")
+
 router = APIRouter(tags=["auth"])
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+class SignupRequest(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=8)
+    display_name: str = ""
 
 
 class CreateUserRequest(BaseModel):
@@ -47,13 +56,8 @@ class CreateTokenRequest(BaseModel):
     expires_at: float = 0.0
 
 
-@router.post("/auth/login")
-async def login(body: LoginRequest, box: Container = Depends(container)) -> dict[str, Any]:
-    user = await box.users.authenticate(body.email, body.password)
-    if user is None:
-        # One message for both "no such user" and "wrong password" — distinguishing them
-        # turns the login form into a user-enumeration oracle.
-        raise api_error(401, "auth.invalid_credentials", "invalid email or password")
+async def _issue_session(box: Container, user: Any) -> dict[str, Any]:
+    """Mint the access/refresh pair a signed-in browser needs."""
     refresh, refresh_hash = box.token_service.create_refresh_token(
         user.user_id, user.org_id)
     await box.refresh_tokens.issue(user.user_id, user.org_id, refresh_hash,
@@ -66,6 +70,52 @@ async def login(body: LoginRequest, box: Container = Depends(container)) -> dict
         "expires_in": box.settings.access_token_ttl,
         "user": user.public_dict(),
     }
+
+
+@router.post("/auth/login")
+async def login(body: LoginRequest, box: Container = Depends(container)) -> dict[str, Any]:
+    user = await box.users.authenticate(body.email, body.password)
+    if user is None:
+        # One message for both "no such user" and "wrong password" — distinguishing them
+        # turns the login form into a user-enumeration oracle.
+        raise api_error(401, "auth.invalid_credentials", "invalid email or password")
+    return await _issue_session(box, user)
+
+
+@router.get("/auth/signup-available")
+async def signup_available(box: Container = Depends(container)) -> dict[str, Any]:
+    """Lets the login page decide whether to offer a "create an account" link."""
+    return {"enabled": box.settings.allow_signup}
+
+
+@router.post("/auth/signup", status_code=201)
+async def signup(body: SignupRequest,
+                 box: Container = Depends(container)) -> dict[str, Any]:
+    """Create an account and sign it in.
+
+    Each sign-up gets **its own org**, and every resource in Zidane is scoped by
+    `org_id` — so a new account starts empty and can never read another account's
+    agents, workflows, executions, scripts, hubs or logs. The new user owns that org,
+    which is what lets them invite others into it later (POST /users).
+    """
+    if not box.settings.allow_signup:
+        raise api_error(403, "auth.signup_disabled",
+                        "public sign-up is disabled on this server")
+    email = body.email.strip().lower()
+    if await box.users.find_by_email_anywhere(email):
+        # Sign-in resolves an address globally, so a duplicate would be unreachable.
+        raise api_error(409, "auth.email_taken", "an account with that email exists")
+
+    org = await box.orgs.create(body.display_name or email.split("@")[0])
+    try:
+        user = await box.users.create(org.org_id, email, body.password, role="owner",
+                                      display_name=body.display_name)
+    except ValueError as exc:
+        raise api_error(400, "user.invalid", str(exc)) from exc
+    # Every org needs its local hub before it can hold scripts or workflows.
+    await box.hubs.ensure_local_hub(org.org_id)
+    logger.info("signup created org %s with owner %s", org.org_id, email)
+    return await _issue_session(box, user)
 
 
 @router.post("/auth/refresh")
@@ -123,6 +173,10 @@ async def list_users(principal: Principal = Depends(require_owner),
 async def create_user(body: CreateUserRequest,
                       principal: Principal = Depends(require_owner),
                       box: Container = Depends(container)) -> dict[str, Any]:
+    # Global, not per-org: sign-in resolves an address across every org, so an address
+    # already used elsewhere would produce an account nobody could sign into.
+    if await box.users.find_by_email_anywhere(body.email):
+        raise api_error(409, "auth.email_taken", "an account with that email exists")
     try:
         user = await box.users.create(principal.org_id, body.email, body.password,
                                       role=body.role, display_name=body.display_name)

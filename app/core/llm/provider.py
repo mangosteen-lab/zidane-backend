@@ -146,13 +146,22 @@ def _to_anthropic(message: dict[str, Any]) -> dict[str, Any]:
 # ----------------------------------------------------------------------------- openai
 
 class OpenAIProvider:
+    """Also the base for every OpenAI-compatible vendor (see DeepSeekProvider).
+
+    The three class attributes below are the whole surface a compatible vendor needs to
+    change: where to send it, what to call the token cap, and what to say in an error.
+    """
+
     name = "openai"
+    default_base_url = "https://api.openai.com"
+    # OpenAI renamed this; compatible vendors overwhelmingly still take `max_tokens`.
+    max_tokens_field = "max_completion_tokens"
 
     def __init__(self, api_key: str, model: str = "gpt-4o",
                  base_url: str = "", client: Any = None):
         self._api_key = api_key
         self._model = model
-        self._base_url = (base_url or "https://api.openai.com").rstrip("/")
+        self._base_url = (base_url or self.default_base_url).rstrip("/")
         self._client = client
 
     async def _http(self) -> Any:
@@ -171,7 +180,7 @@ class OpenAIProvider:
         wire: list[dict[str, Any]] = [{"role": "system", "content": system}]
         wire += [_to_openai(m) for m in messages]
         payload: dict[str, Any] = {"model": self._model, "messages": wire,
-                                   "max_completion_tokens": max_tokens,
+                                   self.max_tokens_field: max_tokens,
                                    "temperature": temperature}
         specs = list(tools or [])
         if response_schema is not None:
@@ -191,7 +200,7 @@ class OpenAIProvider:
             headers={"Authorization": f"Bearer {self._api_key}",
                      "Content-Type": "application/json"})
         if response.status_code >= 400:
-            raise LLMError(f"openai {response.status_code}: {response.text[:400]}")
+            raise LLMError(f"{self.name} {response.status_code}: {response.text[:400]}")
         data = response.json()
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message", {})
@@ -226,6 +235,27 @@ def _to_openai(message: dict[str, Any]) -> dict[str, Any]:
                                              "arguments": json.dumps(c.get("input", {}))}}
                                for c in message["tool_calls"]]}
     return {"role": role or "user", "content": str(message.get("content", ""))}
+
+
+# --------------------------------------------------------------------------- deepseek
+
+class DeepSeekProvider(OpenAIProvider):
+    """DeepSeek speaks the OpenAI chat-completions dialect, including tool calls, so the
+    adapter above is reused wholesale.
+
+    Two differences that matter:
+      - it takes `max_tokens`, not OpenAI's newer `max_completion_tokens`;
+      - `deepseek-reasoner` does not accept tool calls, and the compiler and the assistant
+        both rely on them, so the default model is `deepseek-chat`.
+    """
+
+    name = "deepseek"
+    default_base_url = "https://api.deepseek.com"
+    max_tokens_field = "max_tokens"
+
+    def __init__(self, api_key: str, model: str = "deepseek-chat",
+                 base_url: str = "", client: Any = None):
+        super().__init__(api_key, model or "deepseek-chat", base_url, client)
 
 
 # ------------------------------------------------------------------------------ stub
@@ -278,6 +308,8 @@ def build_provider(provider: str, api_key: str, model: str,
         return AnthropicProvider(api_key, model, base_url)
     if kind in {"openai", "azure-openai"}:
         return OpenAIProvider(api_key, model, base_url)
+    if kind == "deepseek":
+        return DeepSeekProvider(api_key, model, base_url)
     if kind == "stub":
         return StubProvider()
     raise LLMError(f"unknown LLM provider {provider!r}")

@@ -119,6 +119,15 @@ class UserRepository(Repository[User]):
     async def find_by_email(self, org_id: str, email: str) -> User | None:
         return await self.find_one({"org_id": org_id, "email": email.strip().lower()})
 
+    async def find_by_email_anywhere(self, email: str) -> User | None:
+        """Look an address up across every org.
+
+        Sign-in takes an email and no org, so an address has to identify exactly one
+        account globally — signup uses this to refuse a duplicate rather than create a
+        second account that could never be signed into.
+        """
+        return await self.find_one({"email": email.strip().lower()})
+
     async def authenticate(self, email: str, password: str,
                            org_id: str | None = None) -> User | None:
         query: dict[str, Any] = {"email": email.strip().lower()}

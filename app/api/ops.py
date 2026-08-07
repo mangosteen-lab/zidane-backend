@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import PlainTextResponse
 
-from app.api.deps import api_error, container
+from app.api.deps import Principal, api_error, container, current_principal
 from app.core.executions import RUNNING, TERMINAL_STATUSES
 from app.dependencies import Container
 
@@ -28,14 +28,20 @@ def _escape(value: str) -> str:
 
 
 @router.get("/metrics", response_class=PlainTextResponse)
-async def metrics(box: Container = Depends(container)) -> str:
-    """Prometheus exposition.
+async def metrics(principal: Principal = Depends(current_principal),
+                  box: Container = Depends(container)) -> str:
+    """Prometheus exposition, scoped to the caller's org.
 
-    Deliberately unauthenticated but bound to whatever the deployment exposes — the
-    values are counts and ratios, never names of secrets or log content. The alert that
-    matters most is `zidane_unschedulable_tasks`: silent starvation is the costliest
-    failure mode in a label-matched fleet.
+    Authenticated, and every fleet series is filtered to `principal.org_id`: each account
+    is its own tenant, and `zidane_agent_slots` carries agent *names*, so an open endpoint
+    would list the machines of every other account. Only process-level gauges (up, uptime,
+    backing-service connectivity, last retention sweep) are deployment-wide. Scrape it
+    with a user token in `X-Zidane-Token`.
+
+    The alert that matters most is `zidane_unschedulable_tasks`: silent starvation is the
+    costliest failure mode in a label-matched fleet.
     """
+    org_id = principal.org_id
     lines: list[str] = [
         "# HELP zidane_up 1 if the process is serving",
         "# TYPE zidane_up gauge",
@@ -45,7 +51,7 @@ async def metrics(box: Container = Depends(container)) -> str:
         _line("zidane_uptime_seconds", round(time.time() - _STARTED_AT, 1)),
     ]
 
-    sessions = box.registry.all()
+    sessions = [s for s in box.registry.all() if s.org_id == org_id]
     by_status: dict[str, int] = {}
     for session in sessions:
         by_status[session.status.value] = by_status.get(session.status.value, 0) + 1
@@ -70,7 +76,7 @@ async def metrics(box: Container = Depends(container)) -> str:
         lines.append(_line("zidane_agent_slots", session.capacity, {**label, "kind": "capacity"}))
         lines.append(_line("zidane_agent_slots", session.in_flight, {**label, "kind": "in_flight"}))
 
-    executions = await box.executions.find({})
+    executions = await box.executions.find({"org_id": org_id})
     exec_counts: dict[str, int] = {}
     for execution in executions:
         exec_counts[execution.status] = exec_counts.get(execution.status, 0) + 1
@@ -79,7 +85,7 @@ async def metrics(box: Container = Depends(container)) -> str:
     for status, count in sorted(exec_counts.items()):
         lines.append(_line("zidane_executions_total", count, {"status": status}))
 
-    tasks = await box.tasks.find({})
+    tasks = await box.tasks.find({"org_id": org_id})
     task_counts: dict[str, int] = {}
     unschedulable = 0
     for task in tasks:
@@ -108,7 +114,7 @@ async def metrics(box: Container = Depends(container)) -> str:
                   _line("zidane_task_duration_seconds_avg",
                         round(sum(durations) / len(durations), 3))]
 
-    schedules = await box.schedules.find({})
+    schedules = await box.schedules.find({"org_id": org_id})
     lines += ["# HELP zidane_schedules_total Schedules by enabled state",
               "# TYPE zidane_schedules_total gauge",
               _line("zidane_schedules_total",

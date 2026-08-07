@@ -82,7 +82,8 @@ class Container:
             mongo_password=self.settings.mongo_password,
             mongo_auth_source=self.settings.mongo_auth_source,
             redis_username=self.settings.redis_username,
-            redis_password=self.settings.redis_password)
+            redis_password=self.settings.redis_password,
+            require_mongo=self.settings.require_mongo)
         self._log_store_override = log_store
         self._start_scheduler = start_scheduler
         self._started = False

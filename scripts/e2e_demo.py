@@ -108,6 +108,11 @@ class Runner:
     # ------------------------------------------------------------------ infra
     def start_backend(self) -> None:
         env = {**os.environ,
+               # Hermetic by construction: a developer's .env must not point this run at
+               # a real Mongo, where leftover state would make the bootstrap skip and
+               # every assertion below fail for the wrong reason.
+               "ZIDANE_ENV_FILE": "",
+               "ZIDANE_MONGO_URI": "",
                "ZIDANE_BOOTSTRAP_EMAIL": EMAIL,
                "ZIDANE_BOOTSTRAP_PASSWORD": PASSWORD,
                "ZIDANE_JWT_SECRET": "e2e-secret",

@@ -1,10 +1,15 @@
 """MongoDB / Redis connection management.
 
-Both are optional. `connect()` never raises on an unreachable service — it records the
-failure in `status()` and leaves the client `None`, so the repositories fall back to their
-in-memory paths and the process still starts. That behaviour is deliberate: a Zidane
-backend that refuses to boot without Mongo is harder to develop against and gives a worse
-outage than one that boots degraded and says so on /readyz.
+Both are optional. `connect()` records a failure in `status()` and leaves the client
+`None`, so the repositories fall back to their in-memory paths and the process still
+starts. That behaviour is deliberate: a Zidane backend that refuses to boot without Mongo
+is harder to develop against and gives a worse outage than one that boots degraded and
+says so on /readyz.
+
+The one exception is `require_mongo` (`ZIDANE_REQUIRE_MONGO`, set by `make run`): with a
+URI configured *and* that flag on, an unreachable Mongo raises instead. Degrading is the
+right default for a demo; for a server someone is about to create accounts in, it means
+losing them at the next restart with nothing but a warning in the log to say why.
 """
 from __future__ import annotations
 
@@ -37,7 +42,12 @@ class Infrastructure:
         mongo_auth_source: str | None = None,
         redis_username: str | None = None,
         redis_password: str | None = None,
+        require_mongo: bool = False,
     ):
+        # When set, an unreachable Mongo is fatal instead of a fallback to memory. The
+        # fallback is deliberate for tests and demos, but for a server started with a URI
+        # it means state silently evaporating on the next restart.
+        self.require_mongo = require_mongo
         self.mongo_uri = build_mongo_uri(
             mongo_uri or None,
             username=mongo_username or None,
@@ -72,6 +82,12 @@ class Infrastructure:
             except Exception as exc:  # noqa: BLE001 - degradation is the point
                 self.mongo_status.error = str(exc)
                 self.mongo_db = None
+                if self.require_mongo:
+                    raise RuntimeError(
+                        f"MongoDB at {self.mongo_db_name!r} is unreachable ({exc}). "
+                        "ZIDANE_REQUIRE_MONGO is set, so refusing to start with in-memory "
+                        "storage that would lose every account on restart. Start it with "
+                        "`make infra-up`, or unset ZIDANE_REQUIRE_MONGO.") from exc
                 logger.warning("MongoDB unavailable (%s); running with in-memory storage", exc)
 
         if self.redis_status.configured:
@@ -100,7 +116,17 @@ class Infrastructure:
         db = self.mongo_db
         if db is None:
             return
-        await db.users.create_index([("org_id", 1), ("email", 1)], unique=True)
+        # Global, not per-org: sign-in resolves an address with no org in hand, so two
+        # accounts sharing one email would make at least one of them unreachable. The
+        # API refuses a duplicate, but only this index closes the race between two
+        # simultaneous sign-ups.
+        await db.users.create_index([("email", 1)], unique=True, name="email_unique")
+        # Superseded by the line above; dropped so the weaker constraint cannot be the
+        # one an older deployment is relying on.
+        try:
+            await db.users.drop_index("org_id_1_email_1")
+        except Exception:  # noqa: BLE001 - absent on a fresh install, which is fine
+            pass
         await db.user_tokens.create_index([("token_hash", 1)], unique=True)
         await db.agents.create_index([("agent_id", 1)], unique=True)
         await db.agents.create_index([("org_id", 1), ("status", 1)])

@@ -37,7 +37,12 @@ VERSION = "0.1.0"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
-    configure_logging("DEBUG" if settings.debug else "INFO", json_output=not settings.debug)
+    configure_logging(
+        settings.app_log_level or ("DEBUG" if settings.debug else "INFO"),
+        json_output=not settings.debug,
+        file_path=settings.app_log_file,
+        max_mb=settings.app_log_max_mb,
+        file_count=settings.app_log_file_count)
     container = Container(settings)
     await container.start()
     set_container(container)

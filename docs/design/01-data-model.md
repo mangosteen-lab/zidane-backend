@@ -14,6 +14,21 @@ Conventions:
 
 ## 1. Identity & tenancy
 
+**One account, one org.** Public sign-up (`POST /auth/signup`) creates an org *and* its
+owner in one step, so by default an org holds exactly one user. `org_id` is therefore the
+per-user isolation boundary: every collection below carries it, every list query filters
+on it, and every fetch-by-id compares it before returning. An account starts empty and
+cannot see another account's agents, workflows, executions, scripts, hubs or logs — the
+same guarantee modric gets from its `owner` field, expressed through the org that D9
+already introduced for RBAC.
+
+An org can still hold several users: its owner may invite them with `POST /users`, and
+they share everything in it. That is the multi-seat case, not the default.
+
+Because sign-in resolves an address with no org in hand, **email is unique globally**, not
+per org — a duplicate would produce an account nobody could sign into, so both sign-up and
+`POST /users` refuse one with 409.
+
 ### `orgs`
 ```jsonc
 {
@@ -33,7 +48,7 @@ Conventions:
 {
   "user_id": "uuid",
   "org_id": "uuid",
-  "email": "sean@example.com",          // unique per org
+  "email": "sean@example.com",          // unique GLOBALLY (sign-in takes no org)
   "password_hash": "$argon2id$...",
   "display_name": "Sean",
   "role": "owner|admin|operator|viewer",
@@ -429,7 +444,7 @@ TTL index on `at` per org retention.
 ## 6. Index summary
 
 ```js
-db.users.createIndex({org_id: 1, email: 1}, {unique: true})
+db.users.createIndex({email: 1}, {unique: true})   // global: sign-in takes no org
 db.user_tokens.createIndex({token_hash: 1}, {unique: true})
 db.agents.createIndex({agent_id: 1}, {unique: true})
 db.agents.createIndex({org_id: 1, status: 1})

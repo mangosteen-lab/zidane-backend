@@ -205,7 +205,8 @@ human approves, never whether the action is recorded.
 
 ## 6. Observability
 
-**Metrics** (Prometheus at `/metrics`):
+**Metrics** (Prometheus at `/metrics`, authenticated — the fleet series are scoped to the
+caller's org because each account is a tenant; scrape with a user token per account):
 
 ```
 zidane_agents_total{status,org}

@@ -10,12 +10,14 @@ from app.core.crypto import Vault
 from app.core.llm.provider import LLMProvider, build_provider
 from app.core.repository import Repository
 
-PROVIDERS = ("anthropic", "openai", "azure-openai", "stub")
+PROVIDERS = ("anthropic", "openai", "azure-openai", "deepseek", "stub")
 
 DEFAULT_MODELS = {
     "anthropic": "claude-opus-5",
     "openai": "gpt-4o",
     "azure-openai": "gpt-4o",
+    # deepseek-reasoner cannot do tool calls, which the compiler and assistant need.
+    "deepseek": "deepseek-chat",
     "stub": "stub",
 }
 

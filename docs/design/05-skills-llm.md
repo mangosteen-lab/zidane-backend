@@ -240,7 +240,12 @@ class LLMProvider(Protocol):
                        response_schema: dict | None = None) -> LLMResult: ...
 ```
 
-Implementations: `anthropic`, `openai`, `azure-openai`, `bedrock`. Messages are stored in a
+Implementations: `anthropic`, `openai`, `azure-openai`, `deepseek` (`bedrock` not built).
+`deepseek` speaks the OpenAI chat-completions dialect, so it subclasses the OpenAI adapter
+and changes only the base URL, the token-cap field (`max_tokens`, not
+`max_completion_tokens`) and the error label; its default model is `deepseek-chat`, because
+`deepseek-reasoner` cannot make the tool calls the compiler and the assistant depend on.
+Messages are stored in a
 **canonical** internal shape (`role` / `content` / `tool_calls` / `tool_call_id`) and adapted
 per provider, so a user switching models keeps their chat history.
 

@@ -16,6 +16,8 @@ Conventions:
 
 | Method | Path | Notes |
 |---|---|---|
+| `POST` | `/auth/signup` | Public. `{email, password, display_name?}` → a new org + its owner, signed in. 409 on a duplicate email, 403 when `ZIDANE_ALLOW_SIGNUP=0` |
+| `GET` | `/auth/signup-available` | Public. `{enabled}` — the login page hides its link when off |
 | `POST` | `/auth/login` | `{email, password}` → `{access_token, refresh_token, user}` |
 | `POST` | `/auth/refresh` | Rotating refresh tokens |
 | `POST` | `/auth/logout` | Revokes the refresh token |
@@ -137,7 +139,7 @@ Event payloads match modric's chat agent exactly, so the web client ports over.
 |---|---|---|
 | `GET` | `/healthz` | Liveness — no dependency checks |
 | `GET` | `/readyz` | Mongo + Redis reachability; used by the load balancer |
-| `GET` | `/metrics` | Prometheus: queue depth, dispatch latency, agent counts, capacity utilisation, LLM tokens |
+| `GET` | `/metrics` | Prometheus, **authenticated and scoped to the caller's org** — the agent series carry machine names. Process gauges (up, uptime, services) are deployment-wide. Scrape with `X-Zidane-Token` |
 | `GET` | `/version` | Backend version, commit, protocol version |
 | `GET` | `/agent-releases/latest?channel=stable` | Self-upgrade manifest `{version, url, sha256}` |
 

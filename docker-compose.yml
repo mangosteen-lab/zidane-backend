@@ -12,6 +12,14 @@
 # never collide with another Mongo or Redis already running on a shared machine.
 name: zidane
 
+# Container stdout is captured by the docker daemon, so its rotation is configured here
+# rather than in the app: 50MB per file, 5 files, matching the on-disk log files.
+x-log-rotation: &log-rotation
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "5"
+
 services:
   mongo:
     image: mongo:7
@@ -47,16 +55,30 @@ services:
       ZIDANE_BOOTSTRAP_EMAIL: ${ZIDANE_BOOTSTRAP_EMAIL:-admin@example.com}
       ZIDANE_BOOTSTRAP_PASSWORD: ${ZIDANE_BOOTSTRAP_PASSWORD:-change-me-too}
       ZIDANE_LOG_DIR: /var/lib/zidane/task_logs
-    volumes: ["zidane-logs:/var/lib/zidane/task_logs"]
+      # The service log, rotated by the app itself: 50MB x 5 files.
+      ZIDANE_LOG_FILE: /var/log/zidane/backend.log
+      ZIDANE_LOG_LEVEL: ${ZIDANE_LOG_LEVEL:-INFO}
+    volumes:
+      - "zidane-logs:/var/lib/zidane/task_logs"
+      - "zidane-applogs:/var/log/zidane"
+    logging: *log-rotation
     # `make infra-up` brings up only mongo + redis; the app runs from the checkout.
     profiles: ["full"]
 
   web:
     build: ../zidane-web
-    ports: ["17000:17000"]
+    # Published on every interface so the console is reachable from another machine; set
+    # ZIDANE_WEB_BIND=127.0.0.1 to keep it on the loopback of the host running the stack.
+    ports: ["${ZIDANE_WEB_BIND:-0.0.0.0}:17000:17000"]
+    environment:
+      ZIDANE_WEB_PORT: 17000
+      ZIDANE_BACKEND_URL: http://backend:17001
+    # nginx logs to stdout, so its rotation is the docker log driver's job — same 50MB x 5.
+    logging: *log-rotation
     depends_on: [backend]
     profiles: ["full"]
 
 volumes:
   zidane-mongo:
   zidane-logs:
+  zidane-applogs:
