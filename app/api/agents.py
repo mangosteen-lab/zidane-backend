@@ -17,6 +17,9 @@ from app.dependencies import Container
 
 router = APIRouter(tags=["agents"])
 
+# The agent repo is public so these run unauthenticated on any machine.
+AGENT_SCRIPTS = ("https://raw.githubusercontent.com/mangosteen-lab/zidane-agent/main/scripts")
+
 
 class PatchAgentRequest(BaseModel):
     name: str | None = None
@@ -103,10 +106,14 @@ async def install_instructions(token_id: str | None = None,
     return {
         "wss_url": wss_url,
         "token_prefix": prefix,
-        "linux": (f"curl -fsSL {public}/install.sh | sudo bash -s -- "
+        # Served from the public agent repo, not from this backend — nothing here
+        # answers /install.sh, and a one-liner that 404s is worse than no one-liner.
+        "linux": (f"curl -fsSL {AGENT_SCRIPTS}/install.sh | sudo bash -s -- "
                   f"--url {wss_url} --token <YOUR_TOKEN>"),
-        "windows": (f"irm {public}/install.ps1 | iex   "
+        "windows": (f"irm {AGENT_SCRIPTS}/install.ps1 | iex   "
                     f"# then supply {wss_url} and your token"),
+        "uninstall": f"curl -fsSL {AGENT_SCRIPTS}/uninstall.sh | sudo bash",
+        "upgrade": f"curl -fsSL {AGENT_SCRIPTS}/upgrade.sh | sudo bash",
         "container": (f"docker run -d --name zidane-agent "
                       f"-e ZIDANE_BACKEND_WSS_URL={wss_url} "
                       f"-e ZIDANE_BACKEND_API_KEY=<YOUR_TOKEN> "
