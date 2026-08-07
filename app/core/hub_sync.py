@@ -161,6 +161,12 @@ class HubSync:
     def _classify(self, hub: HubRecord, path: str) -> str | None:
         if path.startswith(".zidane/") or path.endswith(MANIFEST_PATH):
             return None
+        # A dotfile is repository housekeeping, not a resource. Without this, the
+        # `.gitkeep` that holds an empty `scripts/` directory in git imports as a script
+        # named ".gitkeep" — and because nothing ever exports it back, every import
+        # recreates it and every prune deletes it again.
+        if path.rsplit("/", 1)[-1].startswith("."):
+            return None
         for kind in self._repos:
             directory = hub.dir_for(kind)
             if path == directory or path.startswith(f"{directory}/"):

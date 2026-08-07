@@ -427,3 +427,31 @@ async def test_ui_created_script_exports_to_a_sane_filename(box: Container, org_
     reimport = await box.hub_sync.import_hub(hub)
     assert reimport.ok, reimport.errors
     assert set(reimport.counts()) == {"unchanged"}
+
+
+async def test_dotfiles_are_not_resources(box, org_id, tmp_path):
+    """A `.gitkeep` holding an empty directory in git is housekeeping, not a script.
+
+    Left unfiltered it imports as a script named ".gitkeep", and since nothing exports it
+    back, each import recreates it and each prune deletes it — a hub that never reaches a
+    steady state.
+    """
+    (tmp_path / "scripts" / "shell").mkdir(parents=True)
+    (tmp_path / "scripts" / ".gitkeep").write_text("", encoding="utf-8")
+    (tmp_path / "scripts" / "shell" / "real.sh").write_text("echo hi\n", encoding="utf-8")
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows" / ".DS_Store").write_text("junk", encoding="utf-8")
+
+    hub = await box.hubs.create(org_id, name="dotfiles", provider="folder",
+                                folder_path=str(tmp_path))
+    result = await box.hub_sync.import_hub(hub)
+
+    assert result.ok, result.errors
+    names = sorted(s.name for s in await box.scripts.list_for_org(org_id))
+    assert names == ["real.sh"]
+    assert result.counts().get("created") == 1
+
+    # And it stays that way: a second import must be a no-op, not a create/delete cycle.
+    again = await box.hub_sync.import_hub(hub)
+    assert again.counts().get("created", 0) == 0
+    assert again.counts().get("deleted", 0) == 0
