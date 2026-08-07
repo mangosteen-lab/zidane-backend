@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -183,7 +184,7 @@ async def test_removed_file_prunes_its_record(box: Container, org_id: str, hub,
     assert await box.workflows.get_by_name(org_id, "nightly") is None
 
 
-async def test_local_edit_and_upstream_change_is_a_conflict_not_a_silent_overwrite(
+async def test_reimport_overwrites_local_changes_with_the_hub_source(
         box: Container, org_id: str, hub, tmp_path: Path):
     await box.hub_sync.import_hub(hub)
     script = await box.scripts.get_by_name(org_id, "build.sh")
@@ -194,11 +195,24 @@ async def test_local_edit_and_upstream_change_is_a_conflict_not_a_silent_overwri
     (tmp_path / "hub/scripts/shell/build.sh").write_text("#!/bin/bash\necho upstream\n")
     result = await box.hub_sync.import_hub(hub)
 
-    conflict = next(c for c in result.changes if c.action == "conflict")
-    assert conflict.name == "build.sh"
-    # The local edit survives; the user chooses.
+    updated = next(c for c in result.changes if c.name == "build.sh")
+    assert updated.action == "updated"
     script = await box.scripts.get_by_name(org_id, "build.sh")
-    assert "edited locally" in script.content
+    assert "upstream" in script.content
+    assert script.dirty is False
+
+
+async def test_reimport_deletes_unexported_objects_assigned_to_the_hub(
+        box: Container, org_id: str, hub):
+    await box.hub_sync.import_hub(hub)
+    created = await box.scripts.create(
+        org_id, hub.hub_id, "local-only.sh", "echo local\n", script_type="shell")
+
+    result = await box.hub_sync.import_hub(hub)
+
+    assert any(c.name == "local-only.sh" and c.action == "deleted"
+               for c in result.changes)
+    assert await box.scripts.get(created.script_id) is None
 
 
 # ------------------------------------------------------------------------- export
@@ -219,6 +233,53 @@ async def test_export_never_writes_a_secret_value(box: Container, org_id: str, h
     assert SECRET_PLACEHOLDER in written
     # The non-sensitive value round-trips normally.
     assert "registry.example.com" in written
+
+
+async def test_export_to_a_chosen_folder_writes_the_complete_hub_without_pushing_source(
+        box: Container, org_id: str, hub, tmp_path: Path):
+    await box.hub_sync.import_hub(hub)
+    workflow = await box.workflows.get_by_name(org_id, "nightly")
+    workflow.description = "local export"
+    workflow.dirty = True
+    await box.workflows.save(workflow)
+    destination = tmp_path / "exported"
+
+    result = await box.hub_sync.export_hub(
+        hub, "local snapshot", destination_path=str(destination))
+
+    assert result.ok, result.errors
+    exported = yaml.safe_load(
+        (destination / "workflows/nightly-build.yaml").read_text())
+    assert exported["description"] == "local export"
+    original = yaml.safe_load(
+        (tmp_path / "hub/workflows/nightly-build.yaml").read_text())
+    assert "description" not in original
+    assert (destination / "scripts/shell/build.sh").exists()
+    assert (destination / "skills/log-triage/SKILL.md").exists()
+    assert (await box.workflows.get(workflow.workflow_id)).dirty is True
+
+
+async def test_git_url_hub_imports_from_a_clone(
+        box: Container, org_id: str, tmp_path: Path):
+    repository = build_hub_folder(tmp_path / "git-source")
+    subprocess.run(["git", "init", "-b", "main"], cwd=repository, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"],
+                   cwd=repository, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repository, check=True)
+    subprocess.run(["git", "add", "."], cwd=repository, check=True)
+    subprocess.run(["git", "commit", "-m", "hub"], cwd=repository, check=True,
+                   capture_output=True)
+    hub = await box.hubs.create(
+        org_id, "git-url", provider="git", repo=repository.as_uri(), branch="main")
+
+    result = await box.hub_sync.import_hub(hub)
+
+    assert result.ok, result.errors
+    assert result.commit_sha
+    script = await box.scripts.get_by_name(org_id, "build.sh", hub.hub_id)
+    assert script is not None
+    assert script.hub_id == hub.hub_id
 
 
 async def test_export_round_trips_to_the_original_filename(box: Container, org_id: str,

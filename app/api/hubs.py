@@ -36,8 +36,12 @@ class HubRequest(BaseModel):
 
 
 class HubPatch(BaseModel):
+    name: str | None = None
+    provider: str | None = None
+    repo: str | None = None
     branch: str | None = None
     root_path: str | None = None
+    folder_path: str | None = None
     token: str | None = None
     priority: int | None = None
     read_only: bool | None = None
@@ -50,6 +54,20 @@ class ExportRequest(BaseModel):
     message: str = "chore: update from zidane"
     resource_ids: list[str] = Field(default_factory=list)
     prune: bool = True
+    folder_path: str = ""
+
+
+def _validate_hub(provider: str, repo: str, folder_path: str, name: str) -> None:
+    if not name.strip():
+        raise api_error(400, "hub.no_name", "hub name cannot be empty")
+    if provider not in {"git", "github", "gitlab", "folder"}:
+        raise api_error(
+            400, "hub.bad_provider",
+            "provider must be git, github, gitlab or folder")
+    if provider in {"git", "github", "gitlab"} and not repo.strip():
+        raise api_error(400, "hub.no_repo", "a git hub needs a repository URL")
+    if provider == "folder" and not folder_path.strip():
+        raise api_error(400, "hub.no_folder", "a folder hub needs folder_path")
 
 
 async def _load(box: Container, hub_id: str, principal: Principal):
@@ -70,15 +88,10 @@ async def list_hubs(principal: Principal = Depends(current_principal),
 @router.post("/hubs", status_code=201)
 async def create_hub(body: HubRequest, principal: Principal = Depends(require_owner),
                      box: Container = Depends(container)) -> dict[str, Any]:
-    if body.provider not in {"github", "folder"}:
-        raise api_error(400, "hub.bad_provider", "provider must be github or folder")
-    if body.provider == "github" and not body.repo:
-        raise api_error(400, "hub.no_repo", "a github hub needs repo (owner/name)")
-    if body.provider == "folder" and not body.folder_path:
-        raise api_error(400, "hub.no_folder", "a folder hub needs folder_path")
+    _validate_hub(body.provider, body.repo, body.folder_path, body.name)
     try:
         hub = await box.hubs.create(
-            principal.org_id, body.name, provider=body.provider, repo=body.repo,
+            principal.org_id, body.name.strip(), provider=body.provider, repo=body.repo,
             branch=body.branch, root_path=body.root_path, folder_path=body.folder_path,
             token=body.token, auth_mode="token" if body.token else "public",
             priority=body.priority, read_only=body.read_only,
@@ -148,7 +161,20 @@ async def patch_hub(hub_id: str, body: HubPatch,
                     principal: Principal = Depends(require_owner),
                     box: Container = Depends(container)) -> dict[str, Any]:
     hub = await _load(box, hub_id, principal)
-    for field_name, value in body.model_dump(exclude_none=True).items():
+    if hub.hub_id == "local":
+        raise api_error(400, "hub.protected", "the built-in local hub cannot be edited")
+    updates = body.model_dump(exclude_none=True)
+    next_name = str(updates.get("name", hub.name)).strip()
+    next_provider = str(updates.get("provider", hub.provider))
+    next_repo = str(updates.get("repo", hub.repo))
+    next_folder_path = str(updates.get("folder_path", hub.folder_path))
+    _validate_hub(next_provider, next_repo, next_folder_path, next_name)
+    if next_name != hub.name:
+        existing = await box.hubs.get_by_name(principal.org_id, next_name)
+        if existing is not None and existing.hub_id != hub.hub_id:
+            raise api_error(409, "hub.exists", f"hub {next_name!r} already exists")
+        updates["name"] = next_name
+    for field_name, value in updates.items():
         setattr(hub, field_name, value)
     if body.token is not None:
         hub.auth_mode = "token" if body.token else "public"
@@ -201,7 +227,8 @@ async def export_hub(hub_id: str, body: ExportRequest, dry_run: bool = False,
     try:
         result = await box.hub_sync.export_hub(
             hub, message=body.message, resource_ids=body.resource_ids or None,
-            dry_run=dry_run, prune=body.prune)
+            dry_run=dry_run, prune=body.prune,
+            destination_path=body.folder_path.strip())
     except HubError as exc:
         raise api_error(502, "hub.unreachable", str(exc)) from exc
     if not result.ok:

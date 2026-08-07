@@ -30,6 +30,21 @@ def container() -> Container:
     return get_container()
 
 
+async def writable_hub(box: Container, principal: Principal, hub_id: str) -> Any:
+    """Validate the ownership target used by resource create endpoints."""
+    # `local` is a per-org sentinel carried by every UI-created resource, not a globally
+    # unique hub UUID. Repository keys are global, so looking it up would return whichever
+    # org initialized last in a multi-tenant process.
+    if hub_id == "local":
+        return None
+    hub = await box.hubs.get(hub_id)
+    if hub is None or hub.org_id != principal.org_id:
+        raise api_error(404, "hub.not_found", "hub not found")
+    if hub.read_only:
+        raise api_error(400, "hub.read_only", f"hub {hub.name!r} is read-only")
+    return hub
+
+
 async def current_principal(
     request: Request,
     authorization: str | None = Header(default=None),

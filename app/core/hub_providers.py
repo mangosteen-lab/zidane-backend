@@ -1,4 +1,4 @@
-"""Transport for hub contents: GitHub over its REST API, or a local folder.
+"""Transport for hub contents: a Git URL, GitHub's REST API, or a local folder.
 
 Both satisfy `HubProvider`, so `hub_sync` never branches on where a hub lives. The folder
 provider is not a test fixture — it is how a locally cloned hub, or a repo on a shared
@@ -10,9 +10,12 @@ import can skip unchanged files without reading them.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -60,28 +63,36 @@ class FolderProvider:
     name = "folder"
 
     def __init__(self, root: str | Path):
-        self._root = Path(root)
+        self._root = Path(root).expanduser()
 
     async def list_files(self) -> list[HubFile]:
         if not self._root.exists():
             return []
+        if not self._root.is_dir():
+            raise HubError(f"{self._root} is not a directory")
         files: list[HubFile] = []
-        for path in sorted(self._root.rglob("*")):
-            if not path.is_file() or ".git/" in path.as_posix():
-                continue
-            size = path.stat().st_size
-            if size > MAX_FILE_BYTES:
-                logger.warning("skipping oversized hub file %s (%d bytes)", path, size)
-                continue
-            files.append(HubFile(path=path.relative_to(self._root).as_posix(),
-                                 sha=blob_sha(_read(path)), size=size))
+        try:
+            for path in sorted(self._root.rglob("*")):
+                if not path.is_file() or ".git/" in path.as_posix():
+                    continue
+                size = path.stat().st_size
+                if size > MAX_FILE_BYTES:
+                    logger.warning("skipping oversized hub file %s (%d bytes)", path, size)
+                    continue
+                files.append(HubFile(path=path.relative_to(self._root).as_posix(),
+                                     sha=blob_sha(_read(path)), size=size))
+        except OSError as exc:
+            raise HubError(f"cannot read {self._root}: {exc}") from exc
         return files
 
     async def read_file(self, path: str) -> str:
         target = self._root / path
         if not target.is_file():
             raise HubError(f"{path} not found")
-        return _read(target)
+        try:
+            return _read(target)
+        except OSError as exc:
+            raise HubError(f"cannot read {target}: {exc}") from exc
 
     async def write(self, changes: dict[str, str | None], message: str,
                     expected: dict[str, str] | None = None) -> str:
@@ -92,13 +103,16 @@ class FolderProvider:
             target = self._root / path
             if target.is_file() and blob_sha(_read(target)) != sha:
                 raise HubConflict(f"{path} changed upstream; import first")
-        for path, content in changes.items():
-            target = self._root / path
-            if content is None:
-                target.unlink(missing_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+        try:
+            for path, content in changes.items():
+                target = self._root / path
+                if content is None:
+                    target.unlink(missing_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            raise HubError(f"cannot write {self._root}: {exc}") from exc
         return await self.head_sha()
 
     async def head_sha(self) -> str:
@@ -108,6 +122,71 @@ class FolderProvider:
         for file in await self.list_files():
             digest.update(f"{file.path}:{file.sha}".encode())
         return digest.hexdigest()
+
+
+class GitProvider:
+    """A read-only checkout of any URL understood by git.
+
+    This covers GitHub, GitLab and self-hosted SSH endpoints without coupling Zidane to
+    either vendor's API. Authentication comes from the service account's normal git/SSH
+    configuration; interactive credential prompts are disabled so an API request cannot
+    hang indefinitely.
+    """
+
+    name = "git"
+
+    def __init__(self, repo_url: str, branch: str = "main"):
+        self._repo_url = repo_url.strip()
+        self._branch = branch.strip() or "main"
+        self._temp: tempfile.TemporaryDirectory[str] | None = None
+        self._root: Path | None = None
+
+    async def _checkout(self) -> Path:
+        if self._root is not None:
+            return self._root
+        if not self._repo_url:
+            raise HubError("git repository URL is empty")
+        self._temp = tempfile.TemporaryDirectory(prefix="zidane-hub-")
+        self._root = Path(self._temp.name) / "repo"
+        await self._git(
+            "clone", "--depth", "1", "--single-branch", "--branch", self._branch,
+            "--", self._repo_url, str(self._root))
+        return self._root
+
+    async def _git(self, *args: str, cwd: Path | None = None) -> str:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "git", "-c", "credential.interactive=never", *args,
+                cwd=str(cwd) if cwd else None, env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as exc:
+            raise HubError(f"cannot run git: {exc}") from exc
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+        except TimeoutError as exc:
+            process.kill()
+            await process.communicate()
+            raise HubError(f"git {args[0]} timed out after 60 seconds") from exc
+        if process.returncode:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            raise HubError(f"git {args[0]} failed: {detail[-1000:] or 'unknown error'}")
+        return stdout.decode("utf-8", errors="replace").strip()
+
+    async def list_files(self) -> list[HubFile]:
+        return await FolderProvider(await self._checkout()).list_files()
+
+    async def read_file(self, path: str) -> str:
+        return await FolderProvider(await self._checkout()).read_file(path)
+
+    async def write(self, changes: dict[str, str | None], message: str,
+                    expected: dict[str, str] | None = None) -> str:
+        raise HubError("Git URL hubs export to a local folder; provide folder_path")
+
+    async def head_sha(self) -> str:
+        root = await self._checkout()
+        return await self._git("rev-parse", "HEAD", cwd=root)
 
 
 class GitHubProvider:
@@ -227,6 +306,11 @@ def build_provider(hub: Any) -> HubProvider:
         if not hub.folder_path:
             raise HubError(f"hub {hub.name!r} has no folder_path")
         return FolderProvider(hub.folder_path)
+    if hub.provider == "git" or hub.provider == "gitlab" or (
+            hub.provider == "github" and _looks_like_git_url(hub.repo)):
+        if not hub.repo:
+            raise HubError(f"hub {hub.name!r} has no repository URL")
+        return GitProvider(hub.repo, hub.branch)
     if hub.provider == "github":
         if not hub.repo:
             raise HubError(f"hub {hub.name!r} has no repo")
@@ -236,3 +320,8 @@ def build_provider(hub: Any) -> HubProvider:
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _looks_like_git_url(repo: str) -> bool:
+    value = repo.strip()
+    return "://" in value or ("@" in value and ":" in value.split("@", 1)[1])

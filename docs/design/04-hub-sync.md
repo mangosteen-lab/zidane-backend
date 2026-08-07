@@ -1,8 +1,9 @@
 # Zidane — Hubs (git as the source of truth)
 
-A **hub** is a GitHub repository holding scripts, skills, workflows, config-maps and
-schedulers. The official hub (`zidane-hubs`) is available to every user, read-only. A user may
-attach any number of private hubs (`mstr-zidane-hubs` is one).
+A **hub** is a git repository holding scripts, skills, workflows, config-maps and
+schedulers. GitHub, GitLab, self-hosted SSH URLs, and local folders are supported. The
+official hub (`zidane-hubs`) is available to every user, read-only. A user may attach any
+number of private hubs (`mstr-zidane-hubs` is one).
 
 Design rule, inherited from modric and non-negotiable: **git owns structure, the backend owns
 secrets.**
@@ -168,11 +169,11 @@ Triggered manually, by GitHub webhook (`push` on the tracked branch), or by the 
 
 ```
 import(hub):
-    tree   = GET /repos/{owner}/{repo}/git/trees/{branch}?recursive=1
+    tree = clone URL/branch, use GitHub API, or read the configured folder
     changed = [n for n in tree if n.sha != stored content_sha]      # sha-diff, not full fetch
     for each changed blob, by kind:
         parse -> upsert by (hub_id, name)
-    prune: records whose source_filename is no longer in the tree are deleted
+    prune: every hub-owned record not present in the tree is deleted
     hub.sync.last_commit_sha = head_sha
 ```
 
@@ -210,10 +211,12 @@ import on any parse error rather than leaving the hub half-applied.
 
 ---
 
-## 5. Export (backend → git)
+## 5. Export (backend → local working copy)
 
-Two paths, matching modric: the GitHub Contents/Git API (one commit, for remote hubs) and a
-folder writer (for a locally cloned hub).
+The web export action asks for a destination path on the backend host and writes the complete
+hub there. This produces a local working copy that the user can review, commit, and push with
+their normal git credentials. The API retains the legacy direct-provider export when no
+`folder_path` is supplied.
 
 ### Round-trip filenames
 
@@ -225,8 +228,8 @@ garbage. UI-created records with no `source_filename` fall back to
 
 ### Orphan pruning
 
-Both export paths prune. The API path marks removed files `sha: null` in the tree; the folder
-path deletes stale `*.yaml|*.yml|*.json` in the definition/config-map/scheduler directories.
+Both export paths prune. The legacy API path marks removed files `sha: null` in the tree; the
+folder path deletes stale `*.yaml|*.yml|*.json` in the definition/config-map/scheduler directories.
 **The scripts directory is never pruned** — it holds arbitrary executables that may be
 referenced by things Zidane does not model.
 
@@ -238,23 +241,24 @@ serializer test suite greps rendered YAML for any stored secret value and fails 
 
 ### Dirty tracking
 
-A UI edit sets `dirty: true`. The hub view shows the pending diff and offers "Export N changed
-resources", producing one commit with a message listing them. `content_sha` is updated from
-the commit response so the next import sees no spurious change.
+A UI edit sets `dirty: true`. A local-folder export writes the complete current hub but leaves
+the records dirty because it did not update the source repository. A legacy direct-provider
+export clears dirty state and updates `content_sha` from the committed content.
 
 ---
 
-## 6. Conflict handling
+## 6. Source authority and conflicts
 
 Import and export can race a human editing the repo.
 
 - **Export** sends the `content_sha` it last saw as the blob's expected `sha`. GitHub rejects
   the write if the file moved on — surfaced as *"`build_server.py` changed upstream; import
   first."* No forced overwrite path exists in the UI.
-- **Import** onto a `dirty` record does **not** silently discard the local edit. The record is
-  marked `conflict: true` and the UI presents both versions with "keep mine / take theirs".
-  This is the one place where git is not unilaterally authoritative, because silently deleting
-  a user's unsaved work is worse than a prompt.
+- **Import** is an explicit reset to the source hub. It overwrites dirty records and deletes
+  hub-assigned objects that are absent from the source, including newly created objects that
+  were not exported. The web UI requires a destructive confirmation before reimporting.
+- Config-map values remain the exception: their source-controlled key set is replaced, but
+  backend-held values are preserved so secret placeholders cannot erase credentials.
 
 ---
 

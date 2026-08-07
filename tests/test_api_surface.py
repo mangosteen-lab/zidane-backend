@@ -105,6 +105,60 @@ async def test_cannot_delete_your_own_account(api):
     assert response.status_code == 400
 
 
+# --------------------------------------------------------------------------- hubs
+
+async def test_hub_crud_resource_ownership_and_local_export(api, tmp_path):
+    client, box = api["client"], api["box"]
+    created = await client.post("/api/v1/hubs", json={
+        "name": "team",
+        "provider": "git",
+        "repo": "ssh://git@gitlab.example.com:2222/group/hub.git",
+        "branch": "main",
+    })
+    assert created.status_code == 201, created.text
+    hub_id = created.json()["hub_id"]
+
+    patched = await client.patch(f"/api/v1/hubs/{hub_id}", json={
+        "name": "platform", "branch": "release",
+    })
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["name"] == "platform"
+    assert patched.json()["branch"] == "release"
+
+    script = await client.post(f"/api/v1/scripts?hub_id={hub_id}", json={
+        "name": "deploy.sh", "content": "echo deploy\n", "script_type": "shell",
+    })
+    assert script.status_code == 201, script.text
+    assert script.json()["hub_id"] == hub_id
+
+    destination = tmp_path / "export"
+    exported = await client.post(f"/api/v1/hubs/{hub_id}/export", json={
+        "folder_path": str(destination),
+    })
+    assert exported.status_code == 200, exported.text
+    assert (destination / "scripts/shell/deploy.sh").read_text() == "echo deploy\n"
+
+    removed = await client.delete(f"/api/v1/hubs/{hub_id}")
+    assert removed.status_code == 200
+    assert await box.scripts.get(script.json()["script_id"]) is not None
+
+
+async def test_create_resource_rejects_a_read_only_hub(api, tmp_path):
+    client = api["client"]
+    created = await client.post("/api/v1/hubs", json={
+        "name": "official", "provider": "folder",
+        "folder_path": str(tmp_path / "official"), "read_only": True,
+    })
+    hub_id = created.json()["hub_id"]
+
+    response = await client.post(f"/api/v1/scripts?hub_id={hub_id}", json={
+        "name": "blocked.sh", "content": "echo no\n", "script_type": "shell",
+    })
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["error"]["code"] == "hub.read_only"
+
+
 # ---------------------------------------------------------------------- llm config
 
 async def test_llm_config_never_returns_the_key(api):

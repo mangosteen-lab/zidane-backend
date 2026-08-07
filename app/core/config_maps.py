@@ -88,8 +88,12 @@ class ConfigMapRepository(Repository[ConfigMapRecord]):
             config_map_id=str(uuid.uuid4()), org_id=org_id, hub_id=hub_id, name=name,
             entries=entries, description=description))
 
-    async def get_by_name(self, org_id: str, name: str) -> ConfigMapRecord | None:
-        return await self.find_one({"org_id": org_id, "name": name})
+    async def get_by_name(self, org_id: str, name: str,
+                          hub_id: str | None = None) -> ConfigMapRecord | None:
+        query = {"org_id": org_id, "name": name}
+        if hub_id is not None:
+            query["hub_id"] = hub_id
+        return await self.find_one(query)
 
     async def list_for_org(self, org_id: str) -> list[ConfigMapRecord]:
         return await self.find({"org_id": org_id}, sort_key=lambda c: c.name.lower())
@@ -116,7 +120,8 @@ class ConfigMapRepository(Repository[ConfigMapRecord]):
         """Git import. The file is authoritative for the **key set**; the backend stays
         authoritative for **values**, because git only ever carries `xxx` placeholders
         for secrets and a naive import would wipe every credential."""
-        existing = await self.get_by_name(org_id, name)
+        existing = await self.find_one(
+            {"org_id": org_id, "hub_id": hub_id, "name": name})
         stored = existing.values() if existing else {}
         merged = [ConfigEntry(key=e.key, value=stored.get(e.key, e.value),
                               sensitive=e.sensitive) for e in entries]

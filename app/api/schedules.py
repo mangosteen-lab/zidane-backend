@@ -6,7 +6,14 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from app.api.deps import Principal, api_error, container, current_principal, require_operator
+from app.api.deps import (
+    Principal,
+    api_error,
+    container,
+    current_principal,
+    require_operator,
+    writable_hub,
+)
 from app.core.schedules import MISFIRE_POLICIES, TriggerSpec, compute_next, preview
 from app.dependencies import DEFAULT_HUB_ID, Container
 
@@ -69,12 +76,13 @@ async def create_schedule(body: ScheduleRequest,
                           principal: Principal = Depends(require_operator),
                           box: Container = Depends(container),
                           hub_id: str = DEFAULT_HUB_ID) -> dict[str, Any]:
+    await writable_hub(box, principal, hub_id)
     spec = _spec(body.trigger)
     _validate(spec)
     if body.misfire_policy not in MISFIRE_POLICIES:
         raise api_error(400, "schedule.bad_misfire",
                         f"misfire_policy must be one of {MISFIRE_POLICIES}")
-    if await box.schedules.get_by_name(principal.org_id, body.name):
+    if await box.schedules.get_by_name(principal.org_id, body.name, hub_id):
         raise api_error(409, "schedule.exists", f"schedule {body.name!r} already exists")
     if await box.resolver.try_resolve(principal.org_id, body.workflow_ref,
                                       default_kind="workflow") is None:

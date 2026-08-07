@@ -12,6 +12,7 @@ from app.api.deps import (
     current_principal,
     require_admin,
     require_operator,
+    writable_hub,
 )
 from app.core.config_maps import ConfigEntry
 from app.dependencies import DEFAULT_HUB_ID, Container
@@ -48,7 +49,8 @@ async def create_config_map(body: ConfigMapRequest,
                             principal: Principal = Depends(require_admin),
                             box: Container = Depends(container),
                             hub_id: str = DEFAULT_HUB_ID) -> dict[str, Any]:
-    if await box.config_maps.get_by_name(principal.org_id, body.name):
+    await writable_hub(box, principal, hub_id)
+    if await box.config_maps.get_by_name(principal.org_id, body.name, hub_id):
         raise api_error(409, "config_map.exists",
                         f"config-map {body.name!r} already exists")
     record = await box.config_maps.create(

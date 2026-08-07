@@ -12,6 +12,7 @@ from app.api.deps import (
     current_principal,
     require_admin,
     require_operator,
+    writable_hub,
 )
 from app.core.llm.provider import LLMError
 from app.core.skill_compiler import CompileError
@@ -53,6 +54,7 @@ async def create_skill(body: SkillRequest,
                        principal: Principal = Depends(require_operator),
                        box: Container = Depends(container),
                        hub_id: str = DEFAULT_HUB_ID) -> dict[str, Any]:
+    await writable_hub(box, principal, hub_id)
     try:
         frontmatter, markdown_body = parse_skill_markdown(body.markdown)
     except SkillParseError as exc:

@@ -26,7 +26,13 @@ from typing import Any
 import yaml
 
 from app.core.config_maps import ConfigEntry
-from app.core.hub_providers import HubConflict, HubError, blob_sha, build_provider
+from app.core.hub_providers import (
+    FolderProvider,
+    HubConflict,
+    HubError,
+    blob_sha,
+    build_provider,
+)
 from app.core.hubs import HubRecord
 from app.core.scripts import (
     SCRIPT_TYPE_NAMES,
@@ -226,12 +232,6 @@ class HubSync:
         if existing is not None and existing.content_sha == sha and not existing.dirty:
             return Change(kind, name, "unchanged", path)
 
-        # A local edit that has not been exported is not silently discarded: deleting a
-        # user's unsaved work is worse than asking them which side wins.
-        if existing is not None and existing.dirty and existing.content_sha != sha:
-            return Change(kind, name, "conflict", path,
-                          "edited locally and changed upstream; export or discard first")
-
         action = "created" if existing is None else "updated"
         if dry_run:
             return Change(kind, name, action, path)
@@ -285,18 +285,19 @@ class HubSync:
 
     async def _prune(self, hub: HubRecord, seen: set[tuple[str, str]],
                      dry_run: bool) -> list[Change]:
-        """Delete records whose source file is gone from the repo.
+        """Delete every hub-owned record whose source file is gone from the repo.
 
-        Only records that were *imported* (they carry a `source_filename`) are pruned —
-        a resource created in the UI and never exported is not an orphan.
+        Reimport is a deliberate reset to the hub's current tree. This includes UI-created
+        resources assigned to the hub but not exported yet; the web UI warns about that
+        destructive behavior before starting an import.
         """
         changes: list[Change] = []
         for kind, repo in self._repos.items():
             for record in await repo.find({"org_id": hub.org_id, "hub_id": hub.hub_id}):
-                if (kind, record.name) in seen or not record.source_filename:
+                if (kind, record.name) in seen:
                     continue
                 changes.append(Change(kind, record.name, "deleted",
-                                      record.source_filename, "removed from the repo"))
+                                      record.source_filename, "not present in the hub source"))
                 if not dry_run:
                     await repo.delete(getattr(record, f"{_key_field(kind)}"))
         return changes
@@ -305,15 +306,20 @@ class HubSync:
 
     async def export_hub(self, hub: HubRecord, message: str = "chore: update from zidane",
                          resource_ids: list[str] | None = None,
-                         dry_run: bool = False, prune: bool = True) -> SyncResult:
+                         dry_run: bool = False, prune: bool = True,
+                         destination_path: str = "") -> SyncResult:
         result = SyncResult(dry_run=dry_run)
-        if hub.read_only:
+        if hub.read_only and not destination_path:
             result.errors.append(
                 {"path": "", "message": f"hub {hub.name!r} is read-only; "
                                         f"copy the resource into your own hub first"})
             return result
 
-        provider = self._provider_factory(hub)
+        local_export = bool(destination_path)
+        provider = (FolderProvider(destination_path) if local_export
+                    else self._provider_factory(hub))
+        destination_shas = ({file.path: file.sha for file in await provider.list_files()}
+                            if local_export else {})
         changes: dict[str, str | None] = {}
         expected: dict[str, str] = {}
         selected = set(resource_ids or [])
@@ -334,21 +340,28 @@ class HubSync:
                 exported_paths.add(path)
                 if kind == "script":
                     scripts.append(record)
-                if blob_sha(content) == record.content_sha and not record.dirty:
+                content_sha = blob_sha(content)
+                if local_export and destination_shas.get(path) == content_sha:
+                    result.changes.append(Change(kind, record.name, "unchanged", path))
+                    continue
+                if not local_export and content_sha == record.content_sha and not record.dirty:
                     result.changes.append(Change(kind, record.name, "unchanged", path))
                     continue
                 changes[path] = content
-                if record.content_sha:
+                if record.content_sha and not local_export:
                     # Send the sha we last saw so GitHub rejects the write if the file
                     # moved on. There is no force path in the UI.
                     expected[path] = record.content_sha
                 result.changes.append(
-                    Change(kind, record.name, "updated" if record.content_sha
-                           else "created", path))
+                    Change(kind, record.name,
+                           "updated" if ((path in destination_shas) if local_export
+                                         else record.content_sha) else "created", path))
 
         if scripts:
             manifest_path = f"{hub.root_path.strip('/')}/{MANIFEST_PATH}".strip("/")
-            changes[manifest_path] = render_manifest(hub, scripts)
+            manifest = render_manifest(hub, scripts)
+            if not local_export or destination_shas.get(manifest_path) != blob_sha(manifest):
+                changes[manifest_path] = manifest
             exported_paths.add(manifest_path)
 
         if prune and not selected:
@@ -368,18 +381,23 @@ class HubSync:
             result.errors.append({"path": "", "message": str(exc)})
             return result
 
-        # Re-stamp content_sha so the next import sees no spurious change.
-        for kind, repo in self._repos.items():
-            for record in await repo.find({"org_id": hub.org_id, "hub_id": hub.hub_id}):
-                path = self._export_path(hub, kind, record)
-                if path in changes and changes[path] is not None:
-                    record.content_sha = blob_sha(changes[path])
-                    record.source_filename = path
-                    record.dirty = False
-                    await repo.save(record)
+        if not local_export:
+            # Re-stamp content_sha only when the source itself was updated. A local
+            # export is a working copy; it must not pretend the remote source changed.
+            for kind, repo in self._repos.items():
+                for record in await repo.find(
+                        {"org_id": hub.org_id, "hub_id": hub.hub_id}):
+                    path = self._export_path(hub, kind, record)
+                    if path in changes and changes[path] is not None:
+                        record.content_sha = blob_sha(changes[path])
+                        record.source_filename = path
+                        record.dirty = False
+                        await repo.save(record)
 
         hub.last_export_at = time.time()
-        hub.last_commit_sha = result.commit_sha
+        hub.updated_at = time.time()
+        if not local_export:
+            hub.last_commit_sha = result.commit_sha
         await self._hubs.save(hub)
         return result
 
@@ -414,9 +432,7 @@ class HubSync:
             # a name that already has one produces `build.sh.sh`, and the next import
             # then reads it as a different script, creating a duplicate and pruning the
             # original. Round-trip stability depends on this.
-            filename = record.name if _has_extension(record.name) else (
-                f"{_slug(record.name)}{_extension_for(record.script_type)}")
-            return f"{directory}/{script_type_name(record.script_type)}/{filename}"
+            return _script_export_path(hub, record)
         if kind == "skill":
             return f"{directory}/{_slug(record.name)}/SKILL.md"
         return f"{directory}/{_slug(record.name)}.yaml"
@@ -521,7 +537,7 @@ def serialize_schedule(record: Any) -> dict[str, Any]:
 def render_manifest(hub: HubRecord, scripts: list[Any]) -> str:
     entries = []
     for record in sorted(scripts, key=lambda s: s.name):
-        path = record.source_filename or record.path
+        path = record.source_filename or _script_export_path(hub, record)
         entries.append({
             "id": record.script_id,
             "path": path,
@@ -581,6 +597,13 @@ _EXTENSIONS = {1: ".bat", 2: ".py", 3: ".sh", 4: ".ps1", 5: ".rb", 6: ".pl"}
 
 def _extension_for(script_type: int) -> str:
     return _EXTENSIONS.get(int(script_type), ".sh")
+
+
+def _script_export_path(hub: HubRecord, record: Any) -> str:
+    directory = hub.dir_for("script")
+    filename = record.name if _has_extension(record.name) else (
+        f"{_slug(record.name)}{_extension_for(record.script_type)}")
+    return f"{directory}/{script_type_name(record.script_type)}/{filename}"
 
 
 def _has_extension(name: str) -> bool:

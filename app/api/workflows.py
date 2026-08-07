@@ -6,7 +6,14 @@ import yaml
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from app.api.deps import Principal, api_error, container, current_principal, require_operator
+from app.api.deps import (
+    Principal,
+    api_error,
+    container,
+    current_principal,
+    require_operator,
+    writable_hub,
+)
 from app.core.engine import LaunchError
 from app.core.validation import Issue, validate_workflow
 from app.core.workflows import WorkflowRecord
@@ -74,6 +81,7 @@ async def create_workflow(body: dict[str, Any],
                           principal: Principal = Depends(require_operator),
                           box: Container = Depends(container),
                           hub_id: str = DEFAULT_HUB_ID) -> dict[str, Any]:
+    await writable_hub(box, principal, hub_id)
     name = str(body.get("name", "")).strip()
     if not name:
         raise api_error(400, "workflow.no_name", "workflow name is required")

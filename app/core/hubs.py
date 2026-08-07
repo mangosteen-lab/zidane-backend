@@ -41,8 +41,8 @@ class HubRecord:
     org_id: str
     name: str                       # used to qualify refs: "mstr/scripts/build.py"
     kind: str = "private"           # official | private
-    provider: str = "github"        # github | folder
-    repo: str = ""                  # owner/repo for github
+    provider: str = "github"        # git | github | gitlab | folder
+    repo: str = ""                  # git URL, or owner/repo for legacy GitHub API hubs
     branch: str = "main"
     root_path: str = ""             # subdirectory, when the hub is not at repo root
     folder_path: str = ""           # for provider == "folder"

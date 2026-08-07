@@ -118,7 +118,7 @@ app/
     scripts.py         script records
     skills.py          SKILL.md parsing + records
     hubs.py            hub records and the multi-hub reference resolver
-    hub_providers.py   GitHub API and local-folder transports
+    hub_providers.py   Git URL, GitHub API, and local-folder transports
     hub_sync.py        git import/export, merge and prune semantics
     schedules.py       cron/interval triggers and the tick loop
     workflows.py       workflow definitions
@@ -164,7 +164,7 @@ error*, not a runtime race.
 | Config-maps, agent-side redaction | working |
 | Envelope encryption at rest | **LLM API keys only** — config-map secret values are stored in the clear; see Known limitations |
 | Log stores: disk (tested), S3/GCS/Azure (implemented), SSE live tail, server-side grep | working |
-| Hubs: git import/export, GitHub + folder providers, multi-hub resolution, webhook | working |
+| Hubs: git import/export, GitHub/GitLab URLs + folder providers, multi-hub resolution, webhook | working |
 | Skills: SKILL.md parsing, LLM compiler with plan cache, validation gauntlet, approval gate | working |
 | Chat assistant: resumable tool loop, approval gate with diffs, compaction | working |
 | Schedulers: cron/interval, misfire policy, preview | working |

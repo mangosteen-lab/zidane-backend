@@ -5,7 +5,14 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
-from app.api.deps import Principal, api_error, container, current_principal, require_operator
+from app.api.deps import (
+    Principal,
+    api_error,
+    container,
+    current_principal,
+    require_operator,
+    writable_hub,
+)
 from app.core.scripts import (
     IOParam,
     coerce_script_type,
@@ -60,6 +67,7 @@ async def create_script(body: ScriptRequest,
                         principal: Principal = Depends(require_operator),
                         box: Container = Depends(container),
                         hub_id: str = DEFAULT_HUB_ID) -> dict[str, Any]:
+    await writable_hub(box, principal, hub_id)
     if await box.scripts.get_by_name(principal.org_id, body.name, hub_id):
         raise api_error(409, "script.exists", f"script {body.name!r} already exists")
     record = await box.scripts.create(
