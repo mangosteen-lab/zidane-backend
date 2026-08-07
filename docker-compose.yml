@@ -1,0 +1,62 @@
+# Development stack.
+#
+# The backend runs without either service (in-memory repositories, single replica); bring
+# them up when you want durability, or to run the integration suite that exercises the
+# Mongo repositories and the Redis cluster paths against real servers.
+#
+#   make infra-up      # just mongo + redis
+#   make integration   # infra + the tests that need it
+#   docker compose --profile full up -d   # the whole stack
+#
+# Host ports are in the project's 17xxx range rather than the defaults, so this stack can
+# never collide with another Mongo or Redis already running on a shared machine.
+name: zidane
+
+services:
+  mongo:
+    image: mongo:7
+    ports: ["17017:27017"]
+    volumes: ["zidane-mongo:/data/db"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    ports: ["17079:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  backend:
+    build: .
+    ports: ["17001:17001"]
+    depends_on:
+      mongo: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    environment:
+      ZIDANE_MONGO_URI: mongodb://mongo:27017
+      ZIDANE_MONGO_DB: zidane
+      ZIDANE_REDIS_URL: redis://redis:6379/0
+      ZIDANE_JWT_SECRET: ${ZIDANE_JWT_SECRET:-change-me}
+      ZIDANE_MASTER_KEY: ${ZIDANE_MASTER_KEY:-}
+      ZIDANE_BOOTSTRAP_EMAIL: ${ZIDANE_BOOTSTRAP_EMAIL:-admin@example.com}
+      ZIDANE_BOOTSTRAP_PASSWORD: ${ZIDANE_BOOTSTRAP_PASSWORD:-change-me-too}
+      ZIDANE_LOG_DIR: /var/lib/zidane/task_logs
+    volumes: ["zidane-logs:/var/lib/zidane/task_logs"]
+    # `make infra-up` brings up only mongo + redis; the app runs from the checkout.
+    profiles: ["full"]
+
+  web:
+    build: ../zidane-web
+    ports: ["17000:17000"]
+    depends_on: [backend]
+    profiles: ["full"]
+
+volumes:
+  zidane-mongo:
+  zidane-logs:
