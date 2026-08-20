@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from cryptography.fernet import Fernet
+from pymongo import ASCENDING, AsyncMongoClient
+from redis.asyncio import Redis
+
+
+def _public(document: dict[str, Any] | None) -> dict[str, Any] | None:
+    if document is None:
+        return None
+    result = dict(document)
+    result["id"] = str(result.pop("_id"))
+    return result
+
+
+class MongoStore:
+    """MongoDB is the durable source of truth; Redis holds only ephemeral coordination."""
+
+    def __init__(self) -> None:
+        self.mongo_uri = os.getenv("ZIDANE_MONGO_URI", "mongodb://127.0.0.1:17017")
+        self.mongo_db_name = os.getenv("ZIDANE_MONGO_DB", "zidane")
+        self.redis_url = os.getenv("ZIDANE_REDIS_URL", "redis://127.0.0.1:17079/0")
+        self.root = Path(os.getenv("ZIDANE_DATA_DIR", "/var/lib/zidane"))
+        self.root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o700)
+        self.archive_dir = self.root / "archives"
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        configured_key = os.getenv("ZIDANE_MASTER_KEY")
+        if configured_key:
+            self.crypto = Fernet(configured_key.encode())
+        else:
+            key_file = self.root / "master.key"
+            if not key_file.exists():
+                key_file.write_bytes(Fernet.generate_key())
+                os.chmod(key_file, 0o600)
+            self.crypto = Fernet(key_file.read_bytes())
+        self.client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(self.mongo_uri)
+        self.db = self.client[self.mongo_db_name]
+        self.redis = Redis.from_url(self.redis_url, decode_responses=True)
+
+    async def start(self) -> None:
+        await self.client.admin.command({"ping": 1})
+        await self.redis.ping()
+        await self._indexes()
+
+    async def close(self) -> None:
+        await self.redis.aclose()
+        await self.client.close()
+
+    async def _indexes(self) -> None:
+        await self.db.users.create_index([("email", ASCENDING)], unique=True)
+        await self.db.tokens.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.agent_keys.create_index([("digest", ASCENDING)], unique=True)
+        await self.db.agent_sessions.create_index([("digest", ASCENDING)], unique=True)
+        await self.db.agent_sessions.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.agents.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
+        await self.db.config_maps.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
+        await self.db.secrets.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
+        await self.db.llm_profiles.create_index(
+            [("agent_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
+        await self.db.llm_auth_flows.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.llm_auth_flows.create_index(
+            [("agent_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.knowledge_sources.create_index(
+            [("agent_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
+        await self.db.knowledge_sources.create_index(
+            [("agent_id", ASCENDING), ("updated", ASCENDING)]
+        )
+        await self.db.rooms.create_index(
+            [("user_id", ASCENDING), ("is_default", ASCENDING)]
+        )
+        await self.db.messages.create_index(
+            [("room_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.chat_deliveries.create_index(
+            [("trace_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.chat_deliveries.create_index(
+            [("agent_id", ASCENDING), ("status", ASCENDING)]
+        )
+        await self.db.agent_events.create_index(
+            [("agent_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.agent_events.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.agent_metrics.create_index(
+            [("agent_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.agent_metrics.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.agent_logs.create_index(
+            [("agent_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.agent_logs.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
+        await self.db.archives.create_index(
+            [("user_id", ASCENDING), ("created", ASCENDING)]
+        )
+
+    async def find_one(
+        self, collection: str, query: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        query = {("_id" if key == "id" else key): value for key, value in query.items()}
+        return _public(await self.db[collection].find_one(query))
+
+    async def find_many(
+        self,
+        collection: str,
+        query: dict[str, Any],
+        *,
+        sort: list[tuple[str, int]] | None = None,
+        limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        query = {("_id" if key == "id" else key): value for key, value in query.items()}
+        cursor = self.db[collection].find(query)
+        if sort:
+            cursor = cursor.sort(sort)
+        if limit:
+            cursor = cursor.limit(limit)
+        return [_public(item) async for item in cursor]
+
+    async def insert(self, collection: str, document: dict[str, Any]) -> dict[str, Any]:
+        payload = dict(document)
+        payload["_id"] = payload.pop("id")
+        await self.db[collection].insert_one(payload)
+        return _public(payload)
+
+    async def update(
+        self,
+        collection: str,
+        record_id: str,
+        fields: dict[str, Any],
+        *,
+        upsert: bool = False,
+    ) -> None:
+        await self.db[collection].update_one(
+            {"_id": record_id}, {"$set": fields}, upsert=upsert
+        )
+
+    async def replace(self, collection: str, document: dict[str, Any]) -> None:
+        payload = dict(document)
+        payload["_id"] = payload.pop("id")
+        await self.db[collection].replace_one(
+            {"_id": payload["_id"]}, payload, upsert=True
+        )
+
+    async def delete(self, collection: str, record_id: str) -> None:
+        await self.db[collection].delete_one({"_id": record_id})
+
+    async def delete_many(self, collection: str, query: dict[str, Any]) -> int:
+        query = {("_id" if key == "id" else key): value for key, value in query.items()}
+        result = await self.db[collection].delete_many(query)
+        return result.deleted_count
+
+    async def consume(
+        self, collection: str, query: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        query = {("_id" if key == "id" else key): value for key, value in query.items()}
+        return _public(await self.db[collection].find_one_and_delete(query))
+
+    async def count(self, collection: str, query: dict[str, Any] | None = None) -> int:
+        return await self.db[collection].count_documents(query or {})
+
+    async def default_room(self, user_id: str, create_id: str, created: float) -> str:
+        row = await self.find_one("rooms", {"user_id": user_id, "is_default": True})
+        if row:
+            return row["id"]
+        await self.insert(
+            "rooms",
+            {
+                "id": create_id,
+                "user_id": user_id,
+                "name": "All agents",
+                "is_default": True,
+                "created": created,
+            },
+        )
+        return create_id
