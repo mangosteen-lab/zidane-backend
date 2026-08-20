@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
+import io
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -1247,3 +1250,219 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
     finally:
         granted_ws.__exit__(None, None, None)
         denied_ws.__exit__(None, None, None)
+
+
+def test_editing_a_secret_keeps_the_values_it_does_not_rewrite(client) -> None:
+    """A null value carries the stored entry forward; values are never readable."""
+    from app.main import store
+
+    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "keeper@example.test", "password": "keeper-password-123"},
+        ).json()["access_token"]
+    }
+
+    created = client.post(
+        "/api/v1/secrets",
+        headers=headers,
+        json={
+            "name": "provider",
+            "values": {"api_key": "keep-me", "org_id": "org-1", "drop_me": "stale"},
+        },
+    )
+    assert created.status_code == 201
+    secret_id = created.json()["secret_id"]
+    original = database.secrets.find_one({"_id": secret_id})["entries"]
+
+    # Rename and re-scope while replacing one value, keeping one, and dropping one.
+    edited = client.put(
+        f"/api/v1/secrets/{secret_id}",
+        headers=headers,
+        json={
+            "name": "provider-renamed",
+            "values": {"api_key": None, "org_id": "org-2"},
+            "visibility": "none",
+        },
+    )
+    assert edited.status_code == 200
+    assert edited.json()["keys"] == ["api_key", "org_id"]
+    assert edited.json()["visibility"] == "none"
+
+    entries = database.secrets.find_one({"_id": secret_id})["entries"]
+    assert entries["api_key"] == original["api_key"]
+    assert store.crypto.decrypt(entries["api_key"].encode()).decode() == "keep-me"
+    assert store.crypto.decrypt(entries["org_id"].encode()).decode() == "org-2"
+    assert "drop_me" not in entries
+    assert "keep-me" not in json.dumps(
+        client.get("/api/v1/secrets", headers=headers).json()
+    )
+
+    # There is nothing to carry forward for a key the secret does not already hold.
+    for body, expected in (
+        ({"name": "provider-renamed", "values": {"api_key": None, "new": None}}, "put"),
+        ({"name": "fresh", "values": {"api_key": None}}, "post"),
+    ):
+        response = (
+            client.put(f"/api/v1/secrets/{secret_id}", headers=headers, json=body)
+            if expected == "put"
+            else client.post("/api/v1/secrets", headers=headers, json=body)
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"]["error"]["code"] == "secret.unknown_key"
+
+
+def test_account_archive_round_trips_and_merges_without_deleting(client) -> None:
+    """Export/import moves account resources; import adds and overwrites, never deletes."""
+    import base64 as b64
+    import tarfile as tf
+
+    from app.main import store
+
+    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
+
+    def account(email: str) -> dict[str, str]:
+        return {
+            "Authorization": "Bearer "
+            + client.post(
+                "/api/v1/auth/signup",
+                json={"email": email, "password": "archive-password-123"},
+            ).json()["access_token"]
+        }
+
+    source = account("archive-source@example.test")
+    source_id = client.get("/api/v1/users/me", headers=source).json()["user_id"]
+    # A bare agent row is enough: scope validation only checks existence and ownership.
+    database.agents.insert_one(
+        {"_id": "archive-agent", "user_id": source_id, "name": "worker-a"}
+    )
+
+    client.post(
+        "/api/v1/skills",
+        headers=source,
+        json={"name": "triage", "content": "# Triage\nSteps.", "visibility": "all"},
+    )
+    client.post(
+        "/api/v1/config-maps",
+        headers=source,
+        json={
+            "name": "runtime",
+            "values": {"LOG_LEVEL": "debug"},
+            "visibility": "none",
+        },
+    )
+    client.post(
+        "/api/v1/secrets",
+        headers=source,
+        json={
+            "name": "MODEL_TOKEN",
+            "values": {"api_key": "archived-secret-value"},
+            "visibility": "selected",
+            "agent_ids": ["archive-agent"],
+        },
+    )
+
+    exported = client.post(
+        "/api/v1/account-export",
+        headers=source,
+        json={"passphrase": "correct passphrase"},
+    )
+    assert exported.status_code == 200
+    assert exported.headers["content-type"] == "application/gzip"
+    assert ".tar.gz" in exported.headers["content-disposition"]
+    raw = exported.content
+    # The credential must not be legible anywhere in the archive.
+    assert b"archived-secret-value" not in gzip.decompress(raw)
+    with tf.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        names = archive.getnames()
+    # The manifest is written first so a reader can plan before extracting.
+    assert names[0] == "manifest.json"
+    assert any(name.startswith("secrets/") for name in names)
+
+    encoded = b64.b64encode(raw).decode()
+    wrong = client.post(
+        "/api/v1/account-imports",
+        headers=source,
+        json={"archive_base64": encoded, "passphrase": "not it", "mode": "inspect"},
+    )
+    assert wrong.status_code == 400
+    assert wrong.json()["detail"]["error"]["code"] == "archive.wrong_passphrase"
+
+    # --- restoring into a second account ---
+    target = account("archive-target@example.test")
+    target_id = client.get("/api/v1/users/me", headers=target).json()["user_id"]
+    client.post(
+        "/api/v1/skills",
+        headers=target,
+        json={"name": "local-only", "content": "# Keep me", "visibility": "all"},
+    )
+    body = {"archive_base64": encoded, "passphrase": "correct passphrase"}
+    plan = client.post(
+        "/api/v1/account-imports", headers=target, json={**body, "mode": "inspect"}
+    ).json()
+    assert plan["secrets_encrypted"] is True
+    assert {item["status"] for item in plan["items"]} == {"new"}
+    assert plan["counts"]["secrets"] == {"new": 1, "conflict": 0}
+    # Inspecting changes nothing.
+    assert database.skills.count_documents({"user_id": target_id}) == 1
+
+    applied = client.post(
+        "/api/v1/account-imports", headers=target, json={**body, "mode": "apply"}
+    ).json()
+    assert applied["counts"]["skills"] == {"created": 1, "updated": 0, "skipped": 0}
+    restored = database.secrets.find_one({"user_id": target_id, "name": "MODEL_TOKEN"})
+    assert (
+        store.crypto.decrypt(restored["entries"]["api_key"].encode()).decode()
+        == "archived-secret-value"
+    )
+    # worker-a does not exist here, so a selected list narrows rather than widening.
+    assert restored["visibility"] == "none"
+    assert restored["agent_ids"] == []
+    assert [
+        item["unknown_agents"] for item in applied["items"] if item["kind"] == "secrets"
+    ] == [["worker-a"]]
+    # A merge never deletes what the archive omits.
+    assert database.skills.find_one({"user_id": target_id, "name": "local-only"})
+
+    # --- a conflict is skipped unless the caller resolves it ---
+    edited = database.skills.find_one({"user_id": target_id, "name": "triage"})
+    client.put(
+        f"/api/v1/skills/{edited['_id']}",
+        headers=target,
+        json={"name": "triage", "content": "# Edited locally", "visibility": "all"},
+    )
+    second = client.post(
+        "/api/v1/account-imports", headers=target, json={**body, "mode": "apply"}
+    ).json()
+    assert second["counts"]["skills"] == {"created": 0, "updated": 0, "skipped": 1}
+    assert (
+        database.skills.find_one({"_id": edited["_id"]})["content"]
+        == "# Edited locally"
+    )
+
+    resolved = client.post(
+        "/api/v1/account-imports",
+        headers=target,
+        json={**body, "mode": "apply", "resolutions": {"skills:triage": "overwrite"}},
+    ).json()
+    assert resolved["counts"]["skills"] == {"created": 0, "updated": 1, "skipped": 0}
+    assert (
+        database.skills.find_one({"_id": edited["_id"]})["content"]
+        == "# Triage\nSteps."
+    )
+    # Restoring into the account that owns worker-a keeps the selected visibility.
+    back = client.post(
+        "/api/v1/account-imports",
+        headers=source,
+        json={
+            **body,
+            "mode": "apply",
+            "resolutions": {"secrets:MODEL_TOKEN": "overwrite"},
+        },
+    ).json()
+    assert back["counts"]["secrets"] == {"created": 0, "updated": 1, "skipped": 0}
+    original = database.secrets.find_one({"user_id": source_id, "name": "MODEL_TOKEN"})
+    assert original["visibility"] == "selected"
+    assert original["agent_ids"] == ["archive-agent"]

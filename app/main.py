@@ -36,9 +36,10 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from app import account_archive
 from app.storage import MongoStore
 
 password_hasher = PasswordHasher()
@@ -477,7 +478,10 @@ class SkillWrite(AccountScope):
 
 class SecretWrite(AccountScope):
     name: str
-    values: dict[str, str] = Field(min_length=1)
+    # A null value keeps the ciphertext already stored under that key; an omitted
+    # key is still dropped, so a write can rename or re-scope without re-entering
+    # credentials the browser is never allowed to read back.
+    values: dict[str, str | None] = Field(min_length=1)
 
 
 class AgentSkillWrite(BaseModel):
@@ -492,7 +496,7 @@ class AgentConfigWrite(BaseModel):
 
 class AgentSecretWrite(BaseModel):
     name: str = Field(min_length=1, max_length=120)
-    value: str = Field(min_length=1, max_length=1_000_000)
+    values: dict[str, str | None] = Field(min_length=1)
 
 
 class AgentImportSelection(BaseModel):
@@ -572,6 +576,28 @@ class ImportRequest(BaseModel):
     mode: str = "validate"
 
 
+class AccountExportRequest(BaseModel):
+    # Only needed when the export carries secrets, but harmless to always supply.
+    passphrase: str = Field(default="", max_length=1_000)
+    kinds: list[Literal["skills", "config_maps", "secrets"]] = Field(
+        default_factory=lambda: list(account_archive.KINDS), max_length=3
+    )
+
+
+class AccountImportRequest(BaseModel):
+    archive_base64: str = Field(min_length=1, max_length=140_000_000)
+    passphrase: str = Field(default="", max_length=1_000)
+    # `inspect` reports the plan and changes nothing; `apply` commits it. An import
+    # only ever adds or overwrites — an account resource missing from the archive is
+    # left exactly where it is.
+    mode: Literal["inspect", "apply"] = "inspect"
+    # Keyed "{kind}:{name}", e.g. "secrets:MODEL_TOKEN". A conflict with no entry here
+    # is skipped, so a caller that ignores the plan can never clobber anything.
+    resolutions: dict[str, Literal["skip", "overwrite"]] = Field(
+        default_factory=dict, max_length=5_000
+    )
+
+
 SAFE_SECRET_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,119}")
 MAX_SECRET_BYTES = 1_000_000
 
@@ -597,7 +623,11 @@ def secret_payload(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def encrypt_entries(values: dict[str, str]) -> dict[str, str]:
+def merge_entries(
+    values: dict[str, str | None], stored: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Ciphertext per key. A null value reuses the ciphertext already stored."""
+    stored = stored or {}
     if not values:
         fail(400, "secret.empty", "a secret needs at least one key")
     if len(values) > 500:
@@ -606,6 +636,15 @@ def encrypt_entries(values: dict[str, str]) -> dict[str, str]:
     for key, value in values.items():
         if not SAFE_SECRET_KEY.fullmatch(key):
             fail(400, "secret.invalid_key", f"unsafe secret key: {key}")
+        if value is None:
+            if key not in stored:
+                fail(
+                    400,
+                    "secret.unknown_key",
+                    f"there is no stored value to keep for {key}",
+                )
+            entries[key] = stored[key]
+            continue
         if not value or len(value.encode()) > MAX_SECRET_BYTES:
             fail(
                 400,
@@ -2257,7 +2296,7 @@ async def create_secret(body: SecretWrite, p: Principal = Depends(principal)):
         "id": ident(),
         "user_id": p.user_id,
         "name": body.name,
-        "entries": encrypt_entries(body.values),
+        "entries": merge_entries(body.values),
         **account_scope_fields(body),
         "created": timestamp,
         "updated": timestamp,
@@ -2278,10 +2317,12 @@ async def update_secret(
     await unique_account_name(
         "secrets", body.name, p.user_id, "secret", "secret", exclude_id=secret_id
     )
-    # A write replaces every key, and clears any pre-map single value with it.
+    # A write replaces every key it names and drops the ones it omits, but a null
+    # value carries the stored entry forward. Either way the pre-map single value
+    # is folded into `entries` and cleared.
     fields = {
         "name": body.name,
-        "entries": encrypt_entries(body.values),
+        "entries": merge_entries(body.values, secret_entries(secret)),
         "ciphertext": None,
         **account_scope_fields(body),
         "updated": now(),
@@ -2691,6 +2732,190 @@ async def download_agent_import(archive_id: str, token: str):
     if not hmac.compare_digest(archive["token_digest"], token_digest(token)):
         fail(401, "archive.invalid_token", "invalid archive download token")
     return FileResponse(archive["path"], filename=f"{archive_id}.tar.gz")
+
+
+ARCHIVE_COLLECTIONS = {
+    "skills": "skills",
+    "config_maps": "config_maps",
+    "secrets": "secrets",
+}
+
+
+def archive_failure(error: account_archive.ArchiveError):
+    fail(error.status, error.code, error.message)
+
+
+def archive_detail(kind: str, record: dict[str, Any]) -> str:
+    if kind == "skills":
+        return f"{len(record['content'])} bytes"
+    return f"{len(record['values' if kind == 'config_maps' else 'entries'])} keys"
+
+
+def imported_scope(record: dict[str, Any], agents: dict[str, str]) -> dict[str, Any]:
+    """Visibility travels by agent name; an unknown name is dropped, never widened.
+
+    A `selected` list that resolves to nothing becomes `none` rather than `all`, so a
+    restore into an account without the original agents cannot over-share a resource.
+    """
+    if record["visibility"] != "selected":
+        return {"visibility": record["visibility"], "agent_ids": []}
+    agent_ids = list(
+        dict.fromkeys(agents[name] for name in record["agent_names"] if name in agents)
+    )
+    if not agent_ids:
+        return {"visibility": "none", "agent_ids": []}
+    return {"visibility": "selected", "agent_ids": agent_ids}
+
+
+async def apply_imported_resource(
+    kind: str,
+    record: dict[str, Any],
+    existing: dict[str, Any] | None,
+    resolution: str,
+    agents: dict[str, str],
+    user_id: str,
+) -> str:
+    if existing and resolution != "overwrite":
+        return "skipped"
+    fields: dict[str, Any] = {
+        "name": record["name"],
+        **imported_scope(record, agents),
+        "updated": now(),
+    }
+    if kind == "skills":
+        if len(record["content"]) > 1_000_000:
+            fail(
+                400,
+                "archive.invalid_resource",
+                f"skill {record['name']} exceeds 1 MiB",
+            )
+        fields["content"] = record["content"]
+    elif kind == "config_maps":
+        fields["values"] = record["values"]
+    else:
+        # Re-encrypted under this deployment's master key, and the pre-map single
+        # value is cleared the same way an ordinary write clears it.
+        fields["entries"] = merge_entries(record["entries"])
+        fields["ciphertext"] = None
+    collection = ARCHIVE_COLLECTIONS[kind]
+    if existing:
+        await store.update(collection, existing["id"], fields)
+        return "updated"
+    await store.insert(
+        collection, {"id": ident(), "user_id": user_id, "created": now(), **fields}
+    )
+    return "created"
+
+
+@app.post("/api/v1/account-export")
+async def export_account(body: AccountExportRequest, p: Principal = Depends(principal)):
+    """Package the account's shareable resources as a downloadable .tar.gz."""
+    agents = {
+        row["id"]: row["name"]
+        for row in await store.find_many("agents", {"user_id": p.user_id})
+    }
+    resources: dict[str, list[dict[str, Any]]] = {}
+    for kind in dict.fromkeys(body.kinds):
+        exported = []
+        for row in await store.find_many(
+            ARCHIVE_COLLECTIONS[kind], {"user_id": p.user_id}
+        ):
+            record = {
+                "name": row["name"],
+                "visibility": row.get("visibility", "all"),
+                "agent_names": [
+                    agents[agent_id]
+                    for agent_id in row.get("agent_ids") or []
+                    if agent_id in agents
+                ],
+            }
+            if kind == "skills":
+                record["content"] = row["content"]
+            elif kind == "config_maps":
+                record["values"] = row.get("values") or {}
+            else:
+                record["entries"] = decrypt_entries(row)
+                if not record["entries"]:
+                    continue
+            exported.append(record)
+        resources[kind] = exported
+    try:
+        raw = account_archive.build(resources, body.passphrase)
+    except account_archive.ArchiveError as error:
+        archive_failure(error)
+    filename = f"zidane-account-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+    return Response(
+        raw,
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Zidane-Checksum": hashlib.sha256(raw).hexdigest(),
+        },
+    )
+
+
+@app.post("/api/v1/account-imports")
+async def import_account(body: AccountImportRequest, p: Principal = Depends(principal)):
+    """Inspect or apply an account archive. A merge never deletes."""
+    try:
+        raw = base64.b64decode(body.archive_base64, validate=True)
+    except ValueError:
+        fail(400, "import.invalid_archive", "archive must be base64")
+    try:
+        archive = account_archive.read(raw, body.passphrase)
+    except account_archive.ArchiveError as error:
+        archive_failure(error)
+
+    agents = {
+        row["name"]: row["id"]
+        for row in await store.find_many("agents", {"user_id": p.user_id})
+    }
+    applying = body.mode == "apply"
+    items: list[dict[str, Any]] = []
+    counts: dict[str, dict[str, int]] = {}
+    for kind in account_archive.KINDS:
+        tally = counts.setdefault(
+            kind,
+            {"created": 0, "updated": 0, "skipped": 0}
+            if applying
+            else {"new": 0, "conflict": 0},
+        )
+        for record in archive["resources"].get(kind) or []:
+            existing = await store.find_one(
+                ARCHIVE_COLLECTIONS[kind],
+                {"user_id": p.user_id, "name": record["name"]},
+            )
+            resolution = (
+                body.resolutions.get(f"{kind}:{record['name']}", "skip")
+                if existing
+                else "overwrite"
+            )
+            item = {
+                "kind": kind,
+                "name": record["name"],
+                "status": "conflict" if existing else "new",
+                "detail": archive_detail(kind, record),
+                "resolution": resolution,
+                "unknown_agents": [
+                    name for name in record["agent_names"] if name not in agents
+                ],
+            }
+            if applying:
+                item["outcome"] = await apply_imported_resource(
+                    kind, record, existing, resolution, agents, p.user_id
+                )
+                tally[item["outcome"]] += 1
+            else:
+                tally[item["status"]] += 1
+            items.append(item)
+    return {
+        "mode": body.mode,
+        "format_version": archive["format_version"],
+        "exported_at": archive["exported_at"],
+        "secrets_encrypted": archive["secrets_encrypted"],
+        "counts": counts,
+        "items": items,
+    }
 
 
 @app.get("/healthz")
