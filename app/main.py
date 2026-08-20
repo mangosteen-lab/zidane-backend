@@ -458,14 +458,26 @@ class Prompt(BaseModel):
     profile_id: str | None = None
 
 
-class Mapping(BaseModel):
+class AccountScope(BaseModel):
+    """Which agents may pull an account resource down into their own storage."""
+
+    visibility: Literal["all", "selected", "none"] = "all"
+    agent_ids: list[str] = Field(default_factory=list, max_length=500)
+
+
+class Mapping(AccountScope):
     name: str
     values: dict[str, str] = Field(default_factory=dict)
 
 
-class SecretWrite(BaseModel):
+class SkillWrite(AccountScope):
+    name: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=1_000_000)
+
+
+class SecretWrite(AccountScope):
     name: str
-    value: str = Field(min_length=1)
+    values: dict[str, str] = Field(min_length=1)
 
 
 class AgentSkillWrite(BaseModel):
@@ -492,6 +504,7 @@ class LLMProfileWrite(BaseModel):
     provider: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
     model: str = Field(min_length=1, max_length=240)
     secret_id: str | None = None
+    secret_key: str | None = Field(default=None, max_length=120)
     base_url: str | None = Field(default=None, max_length=2_000)
     api: (
         Literal[
@@ -512,6 +525,7 @@ class LLMAuthStart(BaseModel):
     provider: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
     auth_method: Literal["api_key", "oauth"]
     secret_id: str | None = None
+    secret_key: str | None = Field(default=None, max_length=120)
 
 
 class LLMAuthInput(BaseModel):
@@ -524,6 +538,7 @@ class KnowledgeSourceWrite(BaseModel):
     kind: Literal["github", "notion", "confluence", "http"]
     url: str = Field(min_length=1, max_length=2_000)
     secret_id: str | None = None
+    secret_key: str | None = Field(default=None, max_length=120)
     refresh_minutes: int = Field(default=60, ge=5, le=10_080)
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -555,6 +570,153 @@ class ResourceWrite(BaseModel):
 class ImportRequest(BaseModel):
     archive_base64: str = Field(min_length=1, max_length=140_000_000)
     mode: str = "validate"
+
+
+SAFE_SECRET_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,119}")
+MAX_SECRET_BYTES = 1_000_000
+
+
+def secret_entries(row: dict[str, Any]) -> dict[str, str]:
+    """Ciphertext per key. A secret written before key/value maps reads as `value`."""
+    entries = row.get("entries")
+    if isinstance(entries, dict) and entries:
+        return entries
+    return {"value": row["ciphertext"]} if row.get("ciphertext") else {}
+
+
+def secret_payload(row: dict[str, Any]) -> dict[str, Any]:
+    entries = secret_entries(row)
+    return {
+        "secret_id": row["id"],
+        "name": row["name"],
+        "keys": sorted(entries),
+        "entry_count": len(entries),
+        "visibility": row.get("visibility", "all"),
+        "agent_ids": row.get("agent_ids", []),
+        "updated_at": row["updated"],
+    }
+
+
+def encrypt_entries(values: dict[str, str]) -> dict[str, str]:
+    if not values:
+        fail(400, "secret.empty", "a secret needs at least one key")
+    if len(values) > 500:
+        fail(400, "secret.too_many_keys", "a secret cannot hold more than 500 keys")
+    entries = {}
+    for key, value in values.items():
+        if not SAFE_SECRET_KEY.fullmatch(key):
+            fail(400, "secret.invalid_key", f"unsafe secret key: {key}")
+        if not value or len(value.encode()) > MAX_SECRET_BYTES:
+            fail(
+                400,
+                "secret.invalid_value",
+                f"the value for {key} must contain 1 to {MAX_SECRET_BYTES} bytes",
+            )
+        entries[key] = store.crypto.encrypt(value.encode()).decode()
+    return entries
+
+
+def decrypt_entries(row: dict[str, Any]) -> dict[str, str]:
+    return {
+        key: store.crypto.decrypt(ciphertext.encode()).decode()
+        for key, ciphertext in secret_entries(row).items()
+    }
+
+
+def secret_credential(row: dict[str, Any], key: str | None, code: str) -> str:
+    """Decrypt one entry; a single-key secret does not have to name its key."""
+    entries = secret_entries(row)
+    if not key:
+        if len(entries) != 1:
+            fail(
+                400,
+                f"{code}.secret_key_required",
+                f"secret {row['name']} holds several keys; choose the one to use",
+            )
+        key = next(iter(entries))
+    if key not in entries:
+        fail(
+            409,
+            f"{code}.secret_key_missing",
+            f"secret {row['name']} has no key named {key}",
+        )
+    return store.crypto.decrypt(entries[key].encode()).decode()
+
+
+def account_skill_payload(
+    row: dict[str, Any], *, include_content: bool = False
+) -> dict[str, Any]:
+    payload = {
+        "skill_id": row["id"],
+        "name": row["name"],
+        "size_bytes": len(row["content"].encode()),
+        "visibility": row.get("visibility", "all"),
+        "agent_ids": row.get("agent_ids", []),
+        "created_at": row["created"],
+        "updated_at": row["updated"],
+    }
+    if include_content:
+        payload["content"] = row["content"]
+    return payload
+
+
+async def unique_account_name(
+    collection: str,
+    name: str,
+    user_id: str,
+    code: str,
+    label: str,
+    exclude_id: str | None = None,
+) -> None:
+    """Each collection carries a unique (user_id, name) index; answer 409, not 500."""
+    existing = await store.find_one(collection, {"user_id": user_id, "name": name})
+    if existing and existing["id"] != exclude_id:
+        fail(409, f"{code}.duplicate_name", f"a {label} named {name} already exists")
+
+
+def visible_to_agent(row: dict[str, Any], agent_id: str) -> bool:
+    """Account resources are visible to every agent unless the owner narrows them."""
+    visibility = row.get("visibility", "all")
+    if visibility == "all":
+        return True
+    if visibility == "selected":
+        return agent_id in (row.get("agent_ids") or [])
+    return False
+
+
+def account_scope_fields(body: AccountScope) -> dict[str, Any]:
+    return {
+        "visibility": body.visibility,
+        "agent_ids": list(dict.fromkeys(body.agent_ids))
+        if body.visibility == "selected"
+        else [],
+    }
+
+
+async def validate_account_scope(body: AccountScope, user_id: str) -> None:
+    if body.visibility != "selected":
+        return
+    if not body.agent_ids:
+        fail(
+            400,
+            "scope.no_agents",
+            "select at least one agent, or change the visibility",
+        )
+    for agent_id in dict.fromkeys(body.agent_ids):
+        agent = await store.find_one("agents", {"id": agent_id})
+        if not agent or agent["user_id"] != user_id:
+            fail(404, "agent.not_found", "agent not found")
+
+
+async def shared_account_row(
+    collection: str, row_id: str, user_id: str, agent_id: str, code: str, label: str
+) -> dict[str, Any]:
+    row = await store.find_one(collection, {"id": row_id})
+    if not row or row["user_id"] != user_id:
+        fail(404, f"{code}.not_found", f"{label} not found")
+    if not visible_to_agent(row, agent_id):
+        fail(403, f"{code}.not_visible", f"this {label} is not shared with this agent")
+    return row
 
 
 def normalize_email(value: str) -> str:
@@ -747,6 +909,7 @@ def llm_profile_payload(row: dict[str, Any]) -> dict[str, Any]:
         "provider": row["provider"],
         "model": row["model"],
         "credential_configured": bool(row.get("secret_id")),
+        "credential_key": row.get("secret_key"),
         "base_url": row.get("base_url"),
         "api": row.get("api"),
         "thinking_level": row["thinking_level"],
@@ -839,7 +1002,10 @@ def safe_llm_auth_event(value: Any) -> dict[str, Any]:
                 if isinstance(link, dict)
             ],
         }
-    return {"type": "progress", "message": str(event.get("message", "Working…"))[:2_000]}
+    return {
+        "type": "progress",
+        "message": str(event.get("message", "Working…"))[:2_000],
+    }
 
 
 def safe_auth_url(value: Any) -> str:
@@ -900,11 +1066,16 @@ async def mark_agent_provider_authenticated(
     await store.update("agents", agent_id, {"capabilities": capabilities})
 
 
-async def validate_llm_profile(body: LLMProfileWrite, user_id: str) -> None:
+async def validate_llm_profile(
+    body: LLMProfileWrite, user_id: str, agent_id: str
+) -> None:
     if body.secret_id:
-        secret = await store.find_one("secrets", {"id": body.secret_id})
-        if not secret or secret["user_id"] != user_id:
-            fail(404, "secret.not_found", "secret not found")
+        secret = await shared_account_row(
+            "secrets", body.secret_id, user_id, agent_id, "secret", "secret"
+        )
+        secret_credential(secret, body.secret_key, "llm")
+    elif body.secret_key:
+        fail(400, "llm.secret_key_without_secret", "choose a secret before a key")
     if bool(body.base_url) != bool(body.api):
         fail(400, "llm.invalid_endpoint", "base_url and api must be set together")
     if body.base_url:
@@ -923,7 +1094,13 @@ async def llm_command(profile: dict[str, Any], *, set_default: bool) -> dict[str
         secret = await store.find_one("secrets", {"id": profile["secret_id"]})
         if not secret:
             fail(409, "llm.secret_missing", "profile credential no longer exists")
-        credential = store.crypto.decrypt(secret["ciphertext"].encode()).decode()
+        if not visible_to_agent(secret, profile["agent_id"]):
+            fail(
+                403,
+                "llm.secret_not_visible",
+                "the profile credential is no longer shared with this agent",
+            )
+        credential = secret_credential(secret, profile.get("secret_key"), "llm")
     return {
         "profile_id": profile["id"],
         "name": profile["name"],
@@ -979,6 +1156,7 @@ def knowledge_source_payload(row: dict[str, Any]) -> dict[str, Any]:
         "kind": row["kind"],
         "url": row["url"],
         "credential_configured": bool(row.get("secret_id")),
+        "credential_key": row.get("secret_key"),
         "refresh_minutes": row["refresh_minutes"],
         "config": row.get("config", {}),
         "agent_id": row.get("agent_id"),
@@ -991,7 +1169,9 @@ def knowledge_source_payload(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def validate_knowledge_source(body: KnowledgeSourceWrite, user_id: str) -> None:
+async def validate_knowledge_source(
+    body: KnowledgeSourceWrite, user_id: str, agent_id: str
+) -> None:
     parsed = urlparse(body.url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         fail(400, "knowledge.invalid_url", "knowledge source must use HTTP(S)")
@@ -1008,9 +1188,12 @@ async def validate_knowledge_source(body: KnowledgeSourceWrite, user_id: str) ->
     }:
         fail(400, "knowledge.invalid_github_url", "GitHub sources must use github.com")
     if body.secret_id:
-        secret = await store.find_one("secrets", {"id": body.secret_id})
-        if not secret or secret["user_id"] != user_id:
-            fail(404, "secret.not_found", "secret not found")
+        secret = await shared_account_row(
+            "secrets", body.secret_id, user_id, agent_id, "secret", "secret"
+        )
+        secret_credential(secret, body.secret_key, "knowledge")
+    elif body.secret_key:
+        fail(400, "knowledge.secret_key_without_secret", "choose a secret before a key")
     if any(
         any(
             word in str(key).lower()
@@ -1031,7 +1214,13 @@ async def knowledge_command(source: dict[str, Any]) -> dict[str, Any]:
         secret = await store.find_one("secrets", {"id": source["secret_id"]})
         if not secret:
             fail(409, "knowledge.secret_missing", "source credential no longer exists")
-        credential = store.crypto.decrypt(secret["ciphertext"].encode()).decode()
+        if not visible_to_agent(secret, source["agent_id"]):
+            fail(
+                403,
+                "knowledge.secret_not_visible",
+                "the source credential is no longer shared with this agent",
+            )
+        credential = secret_credential(secret, source.get("secret_key"), "knowledge")
     return {
         "source_id": source["id"],
         "name": source["name"],
@@ -1118,17 +1307,54 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
     delivery_id = ident()
+    # Direct chat is one continuing conversation per agent: the agent derives its Pi
+    # workspace and session from this id, so a per-prompt id would restart the session
+    # on every message. Group chat passes the room id for the same reason.
+    conversation_id = body.conversation_id or row.get("chat_conversation_id") or ""
+    if not conversation_id:
+        conversation_id = ident()
+        await store.update(
+            "agents", agent_id, {"chat_conversation_id": conversation_id}
+        )
     profile = await runtime_profile(row, body.profile_id)
     if not await plane.send(
         agent_id,
         "PROMPT",
         delivery_id=delivery_id,
-        conversation_id=body.conversation_id or delivery_id,
+        conversation_id=conversation_id,
         text=body.text,
         profile=profile,
     ):
         fail(409, "agent.offline", "agent is not connected")
-    return {"accepted": True, "delivery_id": delivery_id}
+    await store.insert(
+        "agent_events",
+        {
+            "id": ident(),
+            "agent_id": agent_id,
+            "event": {
+                "type": "PROMPT_SENT",
+                "delivery_id": delivery_id,
+                "conversation_id": conversation_id,
+                "text": body.text,
+            },
+            "created": now(),
+            "expires_at": retention_expiry(),
+        },
+    )
+    return {
+        "accepted": True,
+        "delivery_id": delivery_id,
+        "conversation_id": conversation_id,
+    }
+
+
+@app.post("/api/v1/agents/{agent_id}/chat/reset")
+async def reset_agent_chat(agent_id: str, p: Principal = Depends(principal)):
+    """Start a fresh direct-chat conversation, and with it a fresh Pi session."""
+    await owned_agent(agent_id, p)
+    conversation_id = ident()
+    await store.update("agents", agent_id, {"chat_conversation_id": conversation_id})
+    return {"conversation_id": conversation_id}
 
 
 @app.post("/api/v1/agents/{agent_id}/prompts/{delivery_id}/cancel")
@@ -1148,6 +1374,7 @@ async def cancel_prompt(
 async def agent_events(
     agent_id: str,
     delivery_id: str | None = None,
+    limit: int = 500,
     p: Principal = Depends(principal),
 ):
     agent = await store.find_one("agents", {"id": agent_id})
@@ -1162,7 +1389,7 @@ async def agent_events(
         if delivery_id and event.get("delivery_id") != delivery_id:
             continue
         events.append({"created": row["created"], **event})
-    return {"items": events}
+    return {"items": events[-max(1, min(limit, 2_000)) :]}
 
 
 @app.get("/api/v1/agents/{agent_id}/metrics")
@@ -1269,7 +1496,7 @@ async def agent_storage_request(
     capability = (agent.get("capabilities") or {}).get("agent_storage")
     if (
         not isinstance(capability, dict)
-        or safe_nonnegative_int(capability.get("version")) < 1
+        or safe_nonnegative_int(capability.get("version")) < 2
     ):
         fail(
             409,
@@ -1290,7 +1517,9 @@ async def agent_storage_request(
         )
     result = response.get("result")
     if not isinstance(result, dict):
-        fail(502, "agent.storage_invalid_response", "agent returned an invalid response")
+        fail(
+            502, "agent.storage_invalid_response", "agent returned an invalid response"
+        )
     return result
 
 
@@ -1311,9 +1540,7 @@ async def get_agent_skill(
     agent_id: str, skill_id: str, p: Principal = Depends(principal)
 ):
     return agent_storage_item(
-        await agent_storage_request(
-            agent_id, p, "skill.get", skill_id=skill_id
-        )
+        await agent_storage_request(agent_id, p, "skill.get", skill_id=skill_id)
     )
 
 
@@ -1322,9 +1549,7 @@ async def create_agent_skill(
     agent_id: str, body: AgentSkillWrite, p: Principal = Depends(principal)
 ):
     return agent_storage_item(
-        await agent_storage_request(
-            agent_id, p, "skill.create", **body.model_dump()
-        )
+        await agent_storage_request(agent_id, p, "skill.create", **body.model_dump())
     )
 
 
@@ -1350,18 +1575,37 @@ async def update_agent_skill(
 async def delete_agent_skill(
     agent_id: str, skill_id: str, p: Principal = Depends(principal)
 ):
-    result = await agent_storage_request(
-        agent_id, p, "skill.delete", skill_id=skill_id
-    )
+    result = await agent_storage_request(agent_id, p, "skill.delete", skill_id=skill_id)
     if not result.get("deleted"):
         fail(404, "agent.skill_not_found", "skill not found")
     return {"deleted": True}
 
 
-@app.get("/api/v1/agents/{agent_id}/config-maps")
-async def list_agent_config_maps(
-    agent_id: str, p: Principal = Depends(principal)
+@app.post("/api/v1/agents/{agent_id}/skills/import")
+async def import_agent_skills(
+    agent_id: str,
+    body: AgentImportSelection,
+    p: Principal = Depends(principal),
 ):
+    items = []
+    for skill_id in dict.fromkeys(body.ids):
+        row = await shared_account_row(
+            "skills", skill_id, p.user_id, agent_id, "skill", "skill"
+        )
+        items.append(
+            {
+                "source_id": row["id"],
+                "name": row["name"],
+                "content": row["content"],
+            }
+        )
+    if len(json.dumps(items).encode()) > 1_500_000:
+        fail(413, "agent.import_too_large", "selected skills are too large")
+    return await agent_storage_request(agent_id, p, "skill.import", items=items)
+
+
+@app.get("/api/v1/agents/{agent_id}/config-maps")
+async def list_agent_config_maps(agent_id: str, p: Principal = Depends(principal)):
     return await agent_storage_request(agent_id, p, "config.list")
 
 
@@ -1370,9 +1614,7 @@ async def get_agent_config_map(
     agent_id: str, config_id: str, p: Principal = Depends(principal)
 ):
     return agent_storage_item(
-        await agent_storage_request(
-            agent_id, p, "config.get", config_id=config_id
-        )
+        await agent_storage_request(agent_id, p, "config.get", config_id=config_id)
     )
 
 
@@ -1381,9 +1623,7 @@ async def create_agent_config_map(
     agent_id: str, body: AgentConfigWrite, p: Principal = Depends(principal)
 ):
     return agent_storage_item(
-        await agent_storage_request(
-            agent_id, p, "config.create", **body.model_dump()
-        )
+        await agent_storage_request(agent_id, p, "config.create", **body.model_dump())
     )
 
 
@@ -1425,17 +1665,15 @@ async def import_agent_config_maps(
 ):
     items = []
     for map_id in dict.fromkeys(body.ids):
-        row = await store.find_one("config_maps", {"id": map_id})
-        if not row or row["user_id"] != p.user_id:
-            fail(404, "config_map.not_found", "config map not found")
+        row = await shared_account_row(
+            "config_maps", map_id, p.user_id, agent_id, "config_map", "config map"
+        )
         items.append(
             {"source_id": row["id"], "name": row["name"], "values": row["values"]}
         )
     if len(json.dumps(items).encode()) > 1_500_000:
         fail(413, "agent.import_too_large", "selected configuration maps are too large")
-    return await agent_storage_request(
-        agent_id, p, "config.import", items=items
-    )
+    return await agent_storage_request(agent_id, p, "config.import", items=items)
 
 
 @app.get("/api/v1/agents/{agent_id}/secrets")
@@ -1448,9 +1686,7 @@ async def create_agent_secret(
     agent_id: str, body: AgentSecretWrite, p: Principal = Depends(principal)
 ):
     return agent_storage_item(
-        await agent_storage_request(
-            agent_id, p, "secret.create", **body.model_dump()
-        )
+        await agent_storage_request(agent_id, p, "secret.create", **body.model_dump())
     )
 
 
@@ -1493,24 +1729,22 @@ async def import_agent_secrets(
     items = []
     try:
         for secret_id in dict.fromkeys(body.ids):
-            row = await store.find_one("secrets", {"id": secret_id})
-            if not row or row["user_id"] != p.user_id:
-                fail(404, "secret.not_found", "secret not found")
+            row = await shared_account_row(
+                "secrets", secret_id, p.user_id, agent_id, "secret", "secret"
+            )
             items.append(
                 {
                     "source_id": row["id"],
                     "name": row["name"],
-                    "value": store.crypto.decrypt(row["ciphertext"].encode()).decode(),
+                    "values": decrypt_entries(row),
                 }
             )
         if len(json.dumps(items).encode()) > 1_500_000:
             fail(413, "agent.import_too_large", "selected secrets are too large")
-        return await agent_storage_request(
-            agent_id, p, "secret.import", items=items
-        )
+        return await agent_storage_request(agent_id, p, "secret.import", items=items)
     finally:
         for item in items:
-            item["value"] = ""
+            item["values"] = {}
 
 
 @app.get("/api/v1/agents/{agent_id}/memories")
@@ -1589,11 +1823,15 @@ async def start_llm_authentication(
     credential = None
     if body.auth_method == "api_key":
         if not body.secret_id:
-            fail(400, "llm.secret_required", "select a Zidane secret containing the API key")
-        secret = await store.find_one("secrets", {"id": body.secret_id})
-        if not secret or secret["user_id"] != p.user_id:
-            fail(404, "secret.not_found", "secret not found")
-        credential = store.crypto.decrypt(secret["ciphertext"].encode()).decode()
+            fail(
+                400,
+                "llm.secret_required",
+                "select a Zidane secret containing the API key",
+            )
+        secret = await shared_account_row(
+            "secrets", body.secret_id, p.user_id, agent_id, "secret", "secret"
+        )
+        credential = secret_credential(secret, body.secret_key, "llm")
     elif body.secret_id:
         fail(400, "llm.secret_not_allowed", "OAuth login does not use a Zidane secret")
 
@@ -1640,9 +1878,7 @@ async def get_llm_authentication(
     agent_id: str, flow_id: str, p: Principal = Depends(principal)
 ):
     await owned_agent(agent_id, p)
-    flow = await store.find_one(
-        "llm_auth_flows", {"id": flow_id, "agent_id": agent_id}
-    )
+    flow = await store.find_one("llm_auth_flows", {"id": flow_id, "agent_id": agent_id})
     if not flow or flow["user_id"] != p.user_id:
         fail(404, "llm.auth_flow_not_found", "authentication flow not found")
     return llm_auth_flow_payload(flow)
@@ -1656,14 +1892,14 @@ async def answer_llm_authentication(
     p: Principal = Depends(principal),
 ):
     await owned_agent(agent_id, p)
-    flow = await store.find_one(
-        "llm_auth_flows", {"id": flow_id, "agent_id": agent_id}
-    )
+    flow = await store.find_one("llm_auth_flows", {"id": flow_id, "agent_id": agent_id})
     if not flow or flow["user_id"] != p.user_id:
         fail(404, "llm.auth_flow_not_found", "authentication flow not found")
     prompt = flow.get("prompt") or {}
     if flow["status"] != "waiting_input" or prompt.get("prompt_id") != body.prompt_id:
-        fail(409, "llm.auth_prompt_expired", "authentication prompt is no longer waiting")
+        fail(
+            409, "llm.auth_prompt_expired", "authentication prompt is no longer waiting"
+        )
     if not await plane.send(
         agent_id,
         "LLM_AUTH_INPUT",
@@ -1685,9 +1921,7 @@ async def cancel_llm_authentication(
     agent_id: str, flow_id: str, p: Principal = Depends(principal)
 ):
     await owned_agent(agent_id, p)
-    flow = await store.find_one(
-        "llm_auth_flows", {"id": flow_id, "agent_id": agent_id}
-    )
+    flow = await store.find_one("llm_auth_flows", {"id": flow_id, "agent_id": agent_id})
     if not flow or flow["user_id"] != p.user_id:
         fail(404, "llm.auth_flow_not_found", "authentication flow not found")
     await plane.send(agent_id, "LLM_AUTH_CANCEL", flow_id=flow_id)
@@ -1704,7 +1938,7 @@ async def create_llm_profile(
     agent_id: str, body: LLMProfileWrite, p: Principal = Depends(principal)
 ):
     await owned_agent(agent_id, p)
-    await validate_llm_profile(body, p.user_id)
+    await validate_llm_profile(body, p.user_id, agent_id)
     profile_id = ident()
     timestamp = now()
     profile = {
@@ -1732,7 +1966,7 @@ async def update_llm_profile(
     )
     if not profile:
         fail(404, "llm.profile_not_found", "LLM profile not found")
-    await validate_llm_profile(body, p.user_id)
+    await validate_llm_profile(body, p.user_id, agent_id)
     fields = {**body.model_dump(), "updated": now()}
     await store.update("llm_profiles", profile_id, fields)
     return llm_profile_payload({**profile, **fields})
@@ -1795,7 +2029,7 @@ async def create_knowledge_source(
     p: Principal = Depends(principal),
 ):
     await owned_agent(agent_id, p)
-    await validate_knowledge_source(body, p.user_id)
+    await validate_knowledge_source(body, p.user_id, agent_id)
     timestamp = now()
     source = {
         "id": ident(),
@@ -1826,7 +2060,7 @@ async def update_knowledge_source(
     )
     if not source:
         fail(404, "knowledge.source_not_found", "knowledge source not found")
-    await validate_knowledge_source(body, p.user_id)
+    await validate_knowledge_source(body, p.user_id, agent_id)
     fields = {**body.model_dump(), "updated": now(), "status": "stale"}
     await store.update("knowledge_sources", source_id, fields)
     return knowledge_source_payload({**source, **fields})
@@ -1871,6 +2105,71 @@ async def sync_knowledge_source(
     return {"source_id": source_id, "status": "syncing" if sent else "queued"}
 
 
+@app.get("/api/v1/skills")
+async def list_account_skills(p: Principal = Depends(principal)):
+    rows = await store.find_many("skills", {"user_id": p.user_id}, sort=[("name", 1)])
+    return {"items": [account_skill_payload(row) for row in rows]}
+
+
+@app.get("/api/v1/skills/{skill_id}")
+async def get_account_skill(skill_id: str, p: Principal = Depends(principal)):
+    row = await store.find_one("skills", {"id": skill_id})
+    if not row:
+        fail(404, "skill.not_found", "skill not found")
+    owner(row["user_id"], p)
+    return account_skill_payload(row, include_content=True)
+
+
+@app.post("/api/v1/skills", status_code=201)
+async def create_account_skill(body: SkillWrite, p: Principal = Depends(principal)):
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name("skills", body.name, p.user_id, "skill", "skill")
+    timestamp = now()
+    row = {
+        "id": ident(),
+        "user_id": p.user_id,
+        "name": body.name,
+        "content": body.content,
+        **account_scope_fields(body),
+        "created": timestamp,
+        "updated": timestamp,
+    }
+    await store.insert("skills", row)
+    return account_skill_payload(row, include_content=True)
+
+
+@app.put("/api/v1/skills/{skill_id}")
+async def update_account_skill(
+    skill_id: str, body: SkillWrite, p: Principal = Depends(principal)
+):
+    row = await store.find_one("skills", {"id": skill_id})
+    if not row:
+        fail(404, "skill.not_found", "skill not found")
+    owner(row["user_id"], p)
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name(
+        "skills", body.name, p.user_id, "skill", "skill", exclude_id=skill_id
+    )
+    fields = {
+        "name": body.name,
+        "content": body.content,
+        **account_scope_fields(body),
+        "updated": now(),
+    }
+    await store.update("skills", skill_id, fields)
+    return account_skill_payload({**row, **fields}, include_content=True)
+
+
+@app.delete("/api/v1/skills/{skill_id}")
+async def delete_account_skill(skill_id: str, p: Principal = Depends(principal)):
+    row = await store.find_one("skills", {"id": skill_id})
+    if not row:
+        fail(404, "skill.not_found", "skill not found")
+    owner(row["user_id"], p)
+    await store.delete("skills", skill_id)
+    return {"deleted": True}
+
+
 @app.get("/api/v1/config-maps")
 async def list_maps(p: Principal = Depends(principal)):
     return {
@@ -1879,6 +2178,8 @@ async def list_maps(p: Principal = Depends(principal)):
                 "config_map_id": r["id"],
                 "name": r["name"],
                 "values": r["values"],
+                "visibility": r.get("visibility", "all"),
+                "agent_ids": r.get("agent_ids", []),
                 "updated_at": r["updated"],
             }
             for r in await store.find_many("config_maps", {"user_id": p.user_id})
@@ -1888,13 +2189,18 @@ async def list_maps(p: Principal = Depends(principal)):
 
 @app.put("/api/v1/config-maps/{map_id}")
 async def put_map(map_id: str, body: Mapping, p: Principal = Depends(principal)):
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name(
+        "config_maps", body.name, p.user_id, "config_map", "config map", map_id
+    )
+    scope = account_scope_fields(body)
     row = await store.find_one("config_maps", {"id": map_id})
     if row:
         owner(row["user_id"], p)
         await store.update(
             "config_maps",
             map_id,
-            {"name": body.name, "values": body.values, "updated": now()},
+            {"name": body.name, "values": body.values, **scope, "updated": now()},
         )
     else:
         await store.insert(
@@ -1904,11 +2210,17 @@ async def put_map(map_id: str, body: Mapping, p: Principal = Depends(principal))
                 "user_id": p.user_id,
                 "name": body.name,
                 "values": body.values,
+                **scope,
                 "created": now(),
                 "updated": now(),
             },
         )
-    return {"config_map_id": map_id, "name": body.name, "values": body.values}
+    return {
+        "config_map_id": map_id,
+        "name": body.name,
+        "values": body.values,
+        **scope,
+    }
 
 
 @app.post("/api/v1/config-maps", status_code=201)
@@ -1930,7 +2242,7 @@ async def delete_map(map_id: str, p: Principal = Depends(principal)):
 async def list_secrets(p: Principal = Depends(principal)):
     return {
         "items": [
-            {"secret_id": r["id"], "name": r["name"], "updated_at": r["updated"]}
+            secret_payload(r)
             for r in await store.find_many("secrets", {"user_id": p.user_id})
         ]
     }
@@ -1938,20 +2250,20 @@ async def list_secrets(p: Principal = Depends(principal)):
 
 @app.post("/api/v1/secrets", status_code=201)
 async def create_secret(body: SecretWrite, p: Principal = Depends(principal)):
-    secret_id = ident()
-    encrypted = store.crypto.encrypt(body.value.encode()).decode()
-    await store.insert(
-        "secrets",
-        {
-            "id": secret_id,
-            "user_id": p.user_id,
-            "name": body.name,
-            "ciphertext": encrypted,
-            "created": now(),
-            "updated": now(),
-        },
-    )
-    return {"secret_id": secret_id, "name": body.name}
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name("secrets", body.name, p.user_id, "secret", "secret")
+    timestamp = now()
+    row = {
+        "id": ident(),
+        "user_id": p.user_id,
+        "name": body.name,
+        "entries": encrypt_entries(body.values),
+        **account_scope_fields(body),
+        "created": timestamp,
+        "updated": timestamp,
+    }
+    await store.insert("secrets", row)
+    return secret_payload(row)
 
 
 @app.put("/api/v1/secrets/{secret_id}")
@@ -1962,16 +2274,20 @@ async def update_secret(
     if not secret:
         fail(404, "secret.not_found", "secret not found")
     owner(secret["user_id"], p)
-    await store.update(
-        "secrets",
-        secret_id,
-        {
-            "name": body.name,
-            "ciphertext": store.crypto.encrypt(body.value.encode()).decode(),
-            "updated": now(),
-        },
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name(
+        "secrets", body.name, p.user_id, "secret", "secret", exclude_id=secret_id
     )
-    return {"secret_id": secret_id, "name": body.name}
+    # A write replaces every key, and clears any pre-map single value with it.
+    fields = {
+        "name": body.name,
+        "entries": encrypt_entries(body.values),
+        "ciphertext": None,
+        **account_scope_fields(body),
+        "updated": now(),
+    }
+    await store.update("secrets", secret_id, fields)
+    return secret_payload({**secret, **fields, "id": secret_id})
 
 
 @app.delete("/api/v1/secrets/{secret_id}")
@@ -2000,17 +2316,15 @@ async def sync_agent(
     owner(agent["user_id"], p)
     values, secrets_payload = {}, {}
     for map_id in body.config_map_ids:
-        row = await store.find_one("config_maps", {"id": map_id})
-        if not row or row["user_id"] != p.user_id:
-            fail(404, "config_map.not_found", "config map not found")
+        row = await shared_account_row(
+            "config_maps", map_id, p.user_id, agent_id, "config_map", "config map"
+        )
         values.update(row["values"])
     for secret_id in body.secret_ids:
-        row = await store.find_one("secrets", {"id": secret_id})
-        if not row or row["user_id"] != p.user_id:
-            fail(404, "secret.not_found", "secret not found")
-        secrets_payload[row["name"]] = store.crypto.decrypt(
-            row["ciphertext"].encode()
-        ).decode()
+        row = await shared_account_row(
+            "secrets", secret_id, p.user_id, agent_id, "secret", "secret"
+        )
+        secrets_payload[row["name"]] = decrypt_entries(row)
     revision = ident()
     if not await plane.send(
         agent_id,
@@ -2022,6 +2336,64 @@ async def sync_agent(
         fail(409, "agent.offline", "agent is not connected")
     await store.update("agents", agent_id, {"desired": revision})
     return {"revision": revision, "status": "pending"}
+
+
+@app.post("/api/v1/agents/{agent_id}/account-sync")
+async def resync_account_resources(agent_id: str, p: Principal = Depends(principal)):
+    """Refresh this agent's imported copies against the account resources it can see.
+
+    Copies whose source is no longer shared with the agent are removed from it, so
+    revoking visibility actually takes the value off the agent's disk. Resources the
+    agent has never imported are left alone; importing stays an explicit choice.
+    """
+    await owned_agent(agent_id, p)
+    skills, configs, secrets_payload = [], [], []
+    try:
+        for row in await store.find_many("skills", {"user_id": p.user_id}):
+            if visible_to_agent(row, agent_id):
+                skills.append(
+                    {
+                        "source_id": row["id"],
+                        "name": row["name"],
+                        "content": row["content"],
+                    }
+                )
+        for row in await store.find_many("config_maps", {"user_id": p.user_id}):
+            if visible_to_agent(row, agent_id):
+                configs.append(
+                    {
+                        "source_id": row["id"],
+                        "name": row["name"],
+                        "values": row["values"],
+                    }
+                )
+        for row in await store.find_many("secrets", {"user_id": p.user_id}):
+            if visible_to_agent(row, agent_id):
+                secrets_payload.append(
+                    {
+                        "source_id": row["id"],
+                        "name": row["name"],
+                        "values": decrypt_entries(row),
+                    }
+                )
+        payload = {"k": skills, "c": configs, "s": secrets_payload}
+        if len(json.dumps(payload).encode()) > 1_500_000:
+            fail(
+                413,
+                "agent.import_too_large",
+                "the account resources shared with this agent are too large to sync",
+            )
+        return await agent_storage_request(
+            agent_id,
+            p,
+            "account.refresh",
+            skills=skills,
+            configs=configs,
+            secrets=secrets_payload,
+        )
+    finally:
+        for item in secrets_payload:
+            item["values"] = {}
 
 
 @app.get("/api/v1/rooms")
@@ -2598,8 +2970,16 @@ async def agent_socket(ws: WebSocket):
                 else:
                     configured = bool(message.get("configured"))
                     cancelled = bool(message.get("cancelled"))
-                    status = "succeeded" if configured else "cancelled" if cancelled else "failed"
-                    auth_method = str(message.get("auth_method", flow["auth_method"]))[:40]
+                    status = (
+                        "succeeded"
+                        if configured
+                        else "cancelled"
+                        if cancelled
+                        else "failed"
+                    )
+                    auth_method = str(message.get("auth_method", flow["auth_method"]))[
+                        :40
+                    ]
                     source = str(message.get("source", ""))[:500]
                     await store.update(
                         "llm_auth_flows",
@@ -2608,7 +2988,9 @@ async def agent_socket(ws: WebSocket):
                             "status": status,
                             "configured": configured,
                             "source": source or None,
-                            "error": None if configured else str(message.get("error", "Login failed"))[:2_000],
+                            "error": None
+                            if configured
+                            else str(message.get("error", "Login failed"))[:2_000],
                             "prompt": None,
                             "updated": now(),
                         },

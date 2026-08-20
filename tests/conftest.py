@@ -6,6 +6,7 @@ import tempfile
 import uuid
 
 import pytest
+from fastapi.testclient import TestClient
 from pymongo import MongoClient
 from redis import Redis
 
@@ -28,3 +29,16 @@ def isolated_persistence():
     MongoClient(os.environ["ZIDANE_MONGO_URI"]).drop_database(TEST_DATABASE)
     Redis.from_url(os.environ["ZIDANE_REDIS_URL"], decode_responses=True).flushdb()
     shutil.rmtree(TEST_DATA_DIR, ignore_errors=True)
+
+
+@pytest.fixture(scope="session")
+def client():
+    """One TestClient for the whole session.
+
+    The app's AsyncMongoClient binds to the event loop of the first client that starts
+    it, so a second TestClient in the same process cannot reuse it.
+    """
+    from app.main import app
+
+    with TestClient(app) as running:
+        yield running

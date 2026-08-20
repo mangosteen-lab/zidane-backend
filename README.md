@@ -20,6 +20,13 @@ server persists reusable account config maps and encrypted account secrets in Mo
 multi-select import decrypts or reads them only long enough to create independent local
 copies on the selected agent.
 
+An account secret is a named key/value map, the same shape as a config map, with every
+value encrypted separately. An account also owns reusable skills, each a named
+`SKILL.md`. All three carry a visibility — all agents, a chosen list, or none — which is
+enforced on import, on desired-state sync, and on any use as an agent's LLM or knowledge
+credential. `POST /api/v1/agents/{id}/account-sync` re-applies the visible resources to
+the copies that agent already imported and removes the ones it may no longer see.
+
 ## Development
 
 Python 3.12, MongoDB 7, Redis 7, and [uv](https://docs.astral.sh/uv/) are required.

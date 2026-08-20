@@ -64,6 +64,9 @@ class MongoStore:
         await self.db.agents.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
+        await self.db.skills.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
         await self.db.config_maps.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
