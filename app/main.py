@@ -504,11 +504,18 @@ class AgentImportSelection(BaseModel):
 
 
 class LLMProfileWrite(BaseModel):
+    """Relayed verbatim to the agent, which owns and validates the real record.
+
+    The credential is named, never carried: `secret_name` refers to one of the
+    agent's own secrets, so no key crosses the control plane on a profile write.
+    """
+
     name: str = Field(min_length=1, max_length=120)
     provider: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
     model: str = Field(min_length=1, max_length=240)
-    secret_id: str | None = None
+    secret_name: str | None = Field(default=None, max_length=120)
     secret_key: str | None = Field(default=None, max_length=120)
+    set_default: bool = False
     base_url: str | None = Field(default=None, max_length=2_000)
     api: (
         Literal[
@@ -599,6 +606,7 @@ class AccountImportRequest(BaseModel):
 
 
 SAFE_SECRET_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,119}")
+SAFE_PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}")
 MAX_SECRET_BYTES = 1_000_000
 
 
@@ -940,24 +948,6 @@ async def agent_payload(row: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def llm_profile_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "profile_id": row["id"],
-        "agent_id": row["agent_id"],
-        "name": row["name"],
-        "provider": row["provider"],
-        "model": row["model"],
-        "credential_configured": bool(row.get("secret_id")),
-        "credential_key": row.get("secret_key"),
-        "base_url": row.get("base_url"),
-        "api": row.get("api"),
-        "thinking_level": row["thinking_level"],
-        "tools": row.get("tools", []),
-        "created": row["created"],
-        "updated": row["updated"],
-    }
-
-
 def llm_auth_flow_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "flow_id": row["id"],
@@ -1105,87 +1095,16 @@ async def mark_agent_provider_authenticated(
     await store.update("agents", agent_id, {"capabilities": capabilities})
 
 
-async def validate_llm_profile(
-    body: LLMProfileWrite, user_id: str, agent_id: str
-) -> None:
-    if body.secret_id:
-        secret = await shared_account_row(
-            "secrets", body.secret_id, user_id, agent_id, "secret", "secret"
-        )
-        secret_credential(secret, body.secret_key, "llm")
-    elif body.secret_key:
-        fail(400, "llm.secret_key_without_secret", "choose a secret before a key")
-    if bool(body.base_url) != bool(body.api):
-        fail(400, "llm.invalid_endpoint", "base_url and api must be set together")
-    if body.base_url:
-        parsed = urlparse(body.base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            fail(400, "llm.invalid_endpoint", "base_url must be an HTTP(S) URL")
-        if parsed.username or parsed.password:
-            fail(400, "llm.invalid_endpoint", "base_url cannot contain credentials")
-    if any(not name or len(name) > 80 for name in body.tools):
-        fail(400, "llm.invalid_tools", "tool names must contain 1 to 80 characters")
+async def prompt_profile_id(agent: dict[str, Any], requested: str | None) -> str:
+    """Which agent-owned profile a prompt should run under, if not the agent's default.
 
-
-async def llm_command(profile: dict[str, Any], *, set_default: bool) -> dict[str, Any]:
-    credential = None
-    if profile.get("secret_id"):
-        secret = await store.find_one("secrets", {"id": profile["secret_id"]})
-        if not secret:
-            fail(409, "llm.secret_missing", "profile credential no longer exists")
-        if not visible_to_agent(secret, profile["agent_id"]):
-            fail(
-                403,
-                "llm.secret_not_visible",
-                "the profile credential is no longer shared with this agent",
-            )
-        credential = secret_credential(secret, profile.get("secret_key"), "llm")
-    return {
-        "profile_id": profile["id"],
-        "name": profile["name"],
-        "provider": profile["provider"],
-        "model": profile["model"],
-        "credential": credential,
-        "base_url": profile.get("base_url"),
-        "api": profile.get("api"),
-        "thinking_level": profile["thinking_level"],
-        "tools": profile.get("tools", []),
-        "set_default": set_default,
-    }
-
-
-async def runtime_profile(
-    agent: dict[str, Any], requested_profile_id: str | None = None
-) -> dict[str, Any]:
-    profile_id = requested_profile_id or agent.get("llm_profile_id")
-    if not profile_id:
-        return {}
-    profile = await store.find_one("llm_profiles", {"id": profile_id})
-    if (
-        not profile
-        or profile["user_id"] != agent["user_id"]
-        or profile.get("agent_id") != agent["id"]
-    ):
-        fail(409, "llm.profile_missing", "agent LLM profile no longer exists")
-    if requested_profile_id and requested_profile_id != agent.get("llm_profile_id"):
-        revision = ident()
-        if not await plane.send(
-            agent["id"],
-            "APPLY_LLM_PROFILE",
-            revision=revision,
-            **(await llm_command(profile, set_default=False)),
-        ):
-            fail(409, "agent.offline", "agent is not connected")
-    return {
-        "profile_id": profile["id"],
-        "provider": profile["provider"],
-        "model": profile["model"],
-        "secret_name": f"llm-profile-{profile['id']}"
-        if profile.get("secret_id")
-        else None,
-        "thinking_level": profile["thinking_level"],
-        "tools": profile.get("tools", []),
-    }
+    The control plane deliberately knows nothing else about it: profiles live on the
+    agent, so an id is the whole of what can usefully be said here.
+    """
+    del agent
+    if requested and not SAFE_PROFILE_ID.fullmatch(requested):
+        fail(400, "llm.invalid_profile_id", "invalid LLM profile id")
+    return requested or ""
 
 
 def knowledge_source_payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -1330,7 +1249,6 @@ async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
     if not row:
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
-    await store.delete_many("llm_profiles", {"agent_id": agent_id})
     await store.delete_many("llm_auth_flows", {"agent_id": agent_id})
     await store.delete_many("knowledge_sources", {"agent_id": agent_id})
     await store.delete_many("agent_sessions", {"agent_id": agent_id})
@@ -1355,14 +1273,14 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
         await store.update(
             "agents", agent_id, {"chat_conversation_id": conversation_id}
         )
-    profile = await runtime_profile(row, body.profile_id)
+    profile_id = await prompt_profile_id(row, body.profile_id)
     if not await plane.send(
         agent_id,
         "PROMPT",
         delivery_id=delivery_id,
         conversation_id=conversation_id,
         text=body.text,
-        profile=profile,
+        profile_id=profile_id,
     ):
         fail(409, "agent.offline", "agent is not connected")
     await store.insert(
@@ -1529,18 +1447,20 @@ async def agent_storage_request(
     agent_id: str,
     p: Principal,
     operation: str,
+    *,
+    min_version: int = 2,
     **fields: Any,
 ) -> dict[str, Any]:
     agent = await owned_agent(agent_id, p)
     capability = (agent.get("capabilities") or {}).get("agent_storage")
     if (
         not isinstance(capability, dict)
-        or safe_nonnegative_int(capability.get("version")) < 2
+        or safe_nonnegative_int(capability.get("version")) < min_version
     ):
         fail(
             409,
             "agent.storage_not_supported",
-            "update and reconnect the agent before managing its local skills, config, or secrets",
+            "update and reconnect the agent before managing its local skills, config, secrets, or LLM profiles",
         )
     response = await plane.request(
         agent_id, "AGENT_DATA", operation=operation, **fields
@@ -1832,11 +1752,7 @@ async def delete_agent_memory(
 
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")
 async def list_llm_profiles(agent_id: str, p: Principal = Depends(principal)):
-    await owned_agent(agent_id, p)
-    rows = await store.find_many(
-        "llm_profiles", {"agent_id": agent_id}, sort=[("name", 1)]
-    )
-    return {"items": [llm_profile_payload(row) for row in rows]}
+    return await agent_storage_request(agent_id, p, "llm.list", min_version=3)
 
 
 @app.post("/api/v1/agents/{agent_id}/llm-auth", status_code=202)
@@ -1976,20 +1892,11 @@ async def cancel_llm_authentication(
 async def create_llm_profile(
     agent_id: str, body: LLMProfileWrite, p: Principal = Depends(principal)
 ):
-    await owned_agent(agent_id, p)
-    await validate_llm_profile(body, p.user_id, agent_id)
-    profile_id = ident()
-    timestamp = now()
-    profile = {
-        "id": profile_id,
-        "user_id": p.user_id,
-        "agent_id": agent_id,
-        **body.model_dump(),
-        "created": timestamp,
-        "updated": timestamp,
-    }
-    await store.insert("llm_profiles", profile)
-    return llm_profile_payload(profile)
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id, p, "llm.create", min_version=3, **body.model_dump()
+        )
+    )
 
 
 @app.put("/api/v1/agents/{agent_id}/llm-profiles/{profile_id}")
@@ -1999,57 +1906,40 @@ async def update_llm_profile(
     body: LLMProfileWrite,
     p: Principal = Depends(principal),
 ):
-    await owned_agent(agent_id, p)
-    profile = await store.find_one(
-        "llm_profiles", {"id": profile_id, "agent_id": agent_id}
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "llm.update",
+            min_version=3,
+            profile_id=profile_id,
+            **body.model_dump(),
+        )
     )
-    if not profile:
-        fail(404, "llm.profile_not_found", "LLM profile not found")
-    await validate_llm_profile(body, p.user_id, agent_id)
-    fields = {**body.model_dump(), "updated": now()}
-    await store.update("llm_profiles", profile_id, fields)
-    return llm_profile_payload({**profile, **fields})
 
 
 @app.delete("/api/v1/agents/{agent_id}/llm-profiles/{profile_id}")
 async def delete_llm_profile(
     agent_id: str, profile_id: str, p: Principal = Depends(principal)
 ):
-    agent = await owned_agent(agent_id, p)
-    profile = await store.find_one(
-        "llm_profiles", {"id": profile_id, "agent_id": agent_id}
+    result = await agent_storage_request(
+        agent_id, p, "llm.delete", min_version=3, profile_id=profile_id
     )
-    if not profile:
+    if not result.get("deleted"):
         fail(404, "llm.profile_not_found", "LLM profile not found")
-    if agent.get("llm_profile_id") == profile_id:
-        fail(409, "llm.profile_in_use", "LLM profile is assigned to an agent")
-    await store.delete("llm_profiles", profile_id)
     return {"deleted": True}
 
 
-@app.put("/api/v1/agents/{agent_id}/llm-profile/{profile_id}", status_code=202)
-async def assign_llm_profile(
+@app.put("/api/v1/agents/{agent_id}/llm-profile/{profile_id}", status_code=200)
+async def select_llm_profile(
     agent_id: str, profile_id: str, p: Principal = Depends(principal)
 ):
-    await owned_agent(agent_id, p)
-    profile = await store.find_one(
-        "llm_profiles", {"id": profile_id, "agent_id": agent_id}
+    """Choose the agent's default profile. The agent records the choice, not us."""
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id, p, "llm.select", min_version=3, profile_id=profile_id
+        )
     )
-    if not profile:
-        fail(404, "llm.profile_not_found", "LLM profile not found")
-    revision = ident()
-    await store.update(
-        "agents",
-        agent_id,
-        {"llm_profile_id": profile_id, "desired": revision},
-    )
-    sent = await plane.send(
-        agent_id,
-        "APPLY_LLM_PROFILE",
-        revision=revision,
-        **(await llm_command(profile, set_default=True)),
-    )
-    return {"revision": revision, "status": "pending" if sent else "queued"}
 
 
 @app.get("/api/v1/agents/{agent_id}/knowledge-sources")
@@ -2337,12 +2227,8 @@ async def delete_secret(secret_id: str, p: Principal = Depends(principal)):
     if not secret:
         fail(404, "secret.not_found", "secret not found")
     owner(secret["user_id"], p)
-    if await store.find_one(
-        "llm_profiles", {"secret_id": secret_id}
-    ) or await store.find_one("knowledge_sources", {"secret_id": secret_id}):
-        fail(
-            409, "secret.in_use", "secret is referenced by an LLM or knowledge profile"
-        )
+    if await store.find_one("knowledge_sources", {"secret_id": secret_id}):
+        fail(409, "secret.in_use", "secret is referenced by a knowledge source")
     await store.delete("secrets", secret_id)
     return {"deleted": True}
 
@@ -2561,7 +2447,7 @@ async def dispatch_group_message(
                 "source_agent_id": source_agent_id,
                 "instruction": "Reply normally. Mention @agent-name or @all only when another agent should continue the discussion.",
             },
-            profile=await runtime_profile(agent),
+            profile_id="",
         )
         await store.update(
             "chat_deliveries",
@@ -3074,19 +2960,6 @@ async def agent_socket(ws: WebSocket):
                         revision=current["agent_info_revision"],
                         **current["managed_info"],
                     )
-                profile_id = current.get("llm_profile_id") if current else None
-                if profile_id:
-                    profile = await store.find_one(
-                        "llm_profiles", {"id": profile_id, "agent_id": agent_id}
-                    )
-                    if profile:
-                        revision = current.get("desired") or ident()
-                        await plane.send(
-                            agent_id,
-                            "APPLY_LLM_PROFILE",
-                            revision=revision,
-                            **(await llm_command(profile, set_default=True)),
-                        )
                 for source in await store.find_many(
                     "knowledge_sources", {"agent_id": agent_id}
                 ):
@@ -3235,8 +3108,6 @@ async def agent_socket(ws: WebSocket):
                 "STATE_REJECTED",
                 "RESOURCE_APPLIED",
                 "RESOURCE_REJECTED",
-                "LLM_PROFILE_APPLIED",
-                "LLM_PROFILE_REJECTED",
                 "AGENT_INFO_APPLIED",
                 "AGENT_INFO_REJECTED",
                 "KNOWLEDGE_SYNCED",
@@ -3298,15 +3169,10 @@ async def agent_socket(ws: WebSocket):
                                 visited=delivery.get("visited", []),
                                 source_agent_id=agent_id,
                             )
-                if kind in {
-                    "STATE_APPLIED",
-                    "RESOURCE_APPLIED",
-                    "LLM_PROFILE_APPLIED",
-                }:
-                    fields = {"applied": message.get("revision", "")}
-                    if kind == "LLM_PROFILE_APPLIED":
-                        fields["applied_llm_profile_id"] = message.get("profile_id", "")
-                    await store.update("agents", agent_id, fields)
+                if kind in {"STATE_APPLIED", "RESOURCE_APPLIED"}:
+                    await store.update(
+                        "agents", agent_id, {"applied": message.get("revision", "")}
+                    )
                 if kind == "AGENT_INFO_APPLIED":
                     await store.update(
                         "agents",

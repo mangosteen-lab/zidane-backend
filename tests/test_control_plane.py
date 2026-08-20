@@ -152,8 +152,13 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "capabilities": {
                     "pi": True,
                     "agent_storage": {
-                        "version": 2,
-                        "resources": ["skills", "config_maps", "secrets"],
+                        "version": 3,
+                        "resources": [
+                            "skills",
+                            "config_maps",
+                            "secrets",
+                            "llm_profiles",
+                        ],
                     },
                     "model_catalog": [
                         {
@@ -392,66 +397,101 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             time.sleep(0.05)
         assert oauth_flow["event"]["user_code"] == "ABCD-EFGH"
 
-        profile = client.post(
-            f"/api/v1/agents/{agent_id}/llm-profiles",
-            headers=headers,
-            json={
-                "name": "OpenAI primary",
-                "provider": "openai",
-                "model": "gpt-5",
-                "secret_id": secret.json()["secret_id"],
-                "secret_key": "api_key",
-                "thinking_level": "high",
-            },
-        )
-        assert profile.status_code == 201
-        assert profile.json()["credential_configured"] is True
-        assert profile.json()["credential_key"] == "api_key"
-        assert "secret_id" not in profile.json()
-        ambiguous_profile = client.post(
-            f"/api/v1/agents/{agent_id}/llm-profiles",
-            headers=headers,
-            json={
-                "name": "Ambiguous",
-                "provider": "openai",
-                "model": "gpt-5",
-                "secret_id": secret.json()["secret_id"],
-            },
-        )
-        assert ambiguous_profile.status_code == 400
-        assert (
-            ambiguous_profile.json()["detail"]["error"]["code"]
-            == "llm.secret_key_required"
-        )
-        profile_id = profile.json()["profile_id"]
-        assert (
-            client.get(
-                f"/api/v1/agents/{second_agent_id}/llm-profiles",
+        # LLM profiles are agent-owned: these routes are relays, and the control
+        # plane keeps no copy and never sees a credential.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            creating = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/llm-profiles",
                 headers=headers,
-            ).json()["items"]
-            == []
-        )
-        assert (
-            client.put(
-                f"/api/v1/agents/{second_agent_id}/llm-profile/{profile_id}",
+                json={
+                    "name": "OpenAI primary",
+                    "provider": "openai",
+                    "model": "gpt-5",
+                    "secret_name": "OPENAI",
+                    "secret_key": "api_key",
+                    "thinking_level": "high",
+                },
+            )
+            create_request = ws.receive_json()
+            assert create_request["type"] == "AGENT_DATA"
+            assert create_request["operation"] == "llm.create"
+            # The credential is named, never carried.
+            assert create_request["secret_name"] == "OPENAI"
+            assert "credential" not in create_request
+            assert "never-return-this" not in json.dumps(create_request)
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": create_request["request_id"],
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "profile_id": "profile-1",
+                            "name": create_request["name"],
+                            "provider": "openai",
+                            "model": "gpt-5",
+                            "secret_name": "OPENAI",
+                            "secret_key": "api_key",
+                            "is_default": True,
+                        }
+                    },
+                }
+            )
+            created = creating.result(timeout=2)
+            assert created.status_code == 201
+            assert created.json()["profile_id"] == "profile-1"
+            assert created.json()["is_default"] is True
+
+            selecting = executor.submit(
+                client.put,
+                f"/api/v1/agents/{agent_id}/llm-profile/profile-1",
                 headers=headers,
-            ).status_code
-            == 404
-        )
-        assigned = client.put(
-            f"/api/v1/agents/{agent_id}/llm-profile/{profile_id}",
-            headers=headers,
-        )
-        assert assigned.status_code == 202
-        llm_state = ws.receive_json()
-        assert llm_state["type"] == "APPLY_LLM_PROFILE"
-        assert llm_state["credential"] == "never-return-this"
-        ws.send_json(
-            {
-                "type": "LLM_PROFILE_APPLIED",
-                "revision": llm_state["revision"],
-                "profile_id": profile_id,
-            }
+            )
+            select_request = ws.receive_json()
+            assert select_request["operation"] == "llm.select"
+            assert select_request["profile_id"] == "profile-1"
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": select_request["request_id"],
+                    "ok": True,
+                    "result": {"item": {"profile_id": "profile-1", "is_default": True}},
+                }
+            )
+            assert selecting.result(timeout=2).status_code == 200
+
+            # A rejection from the agent surfaces rather than being invented here.
+            refusing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/llm-profiles",
+                headers=headers,
+                json={
+                    "name": "Bad",
+                    "provider": "openai",
+                    "model": "gpt-5",
+                    "secret_name": "ABSENT",
+                },
+            )
+            refuse_request = ws.receive_json()
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": refuse_request["request_id"],
+                    "ok": False,
+                    "error": "this agent has no secret named ABSENT",
+                }
+            )
+            refused = refusing.result(timeout=2)
+            assert refused.status_code == 400
+            assert refused.json()["detail"]["error"]["code"] == "agent.storage_rejected"
+
+        # Nothing about the profile is persisted server-side.
+        assert (
+            "llm_profiles"
+            not in MongoClient(os.environ["ZIDANE_MONGO_URI"])[
+                TEST_DATABASE
+            ].list_collection_names()
         )
 
         prompted = client.post(
@@ -462,9 +502,9 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         assert prompted.status_code == 202
         prompt_message = ws.receive_json()
         assert prompt_message["type"] == "PROMPT"
-        assert prompt_message["profile"]["provider"] == "openai"
-        assert prompt_message["profile"]["model"] == "gpt-5"
-        assert "credential" not in prompt_message["profile"]
+        # The agent resolves its own profile; the frame carries at most an id.
+        assert prompt_message["profile_id"] == ""
+        assert "profile" not in prompt_message
 
         # The prompt is stored alongside the reply, so a reopened console can rebuild
         # the whole conversation rather than only the agent's half of it.
@@ -1172,19 +1212,6 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
             json={"secret_ids": [secret.json()["secret_id"]]},
         )
         assert refused_sync.status_code == 403
-        refused_profile = client.post(
-            f"/api/v1/agents/{denied_id}/llm-profiles",
-            headers=headers,
-            json={
-                "name": "Denied",
-                "provider": "openai",
-                "model": "gpt-5",
-                "secret_id": secret.json()["secret_id"],
-                "secret_key": "api_key",
-            },
-        )
-        assert refused_profile.status_code == 403
-
         # A permitted agent is sent the current values, in one refresh command.
         with ThreadPoolExecutor(max_workers=1) as executor:
             resync = executor.submit(
