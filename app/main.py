@@ -1901,6 +1901,22 @@ async def run_crontab_task(
     }
 
 
+@app.get("/api/v1/agents/{agent_id}/crontab/{task_id}/progress")
+async def crontab_task_progress(
+    agent_id: str, task_id: str, p: Principal = Depends(principal)
+):
+    """What a running task is doing right now.
+
+    A scheduled run is silent by design — it emits no prompt events, so it reaches no
+    room, thread, or direct message — and records itself only in history, which lands
+    when it is already over. This is how a run can be watched without giving it a voice
+    in a conversation.
+    """
+    return await agent_storage_request(
+        agent_id, p, "cron.progress", min_version=4, task_id=task_id
+    )
+
+
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")
 async def list_llm_profiles(agent_id: str, p: Principal = Depends(principal)):
     return await agent_storage_request(agent_id, p, "llm.list", min_version=3)

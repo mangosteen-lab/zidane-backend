@@ -1895,6 +1895,35 @@ def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> No
             assert queued_run.status_code == 202
             assert queued_run.json() == {"started": False, "queued": True}
 
+            # A silent run records itself only in history, which lands when it is
+            # already over, so progress is read from the agent's live buffer.
+            watching = executor.submit(
+                client.get,
+                f"/api/v1/agents/{agent_id}/crontab/task-1/progress",
+                headers=headers,
+            )
+            progress_request = agent_receive_type(ws, "AGENT_DATA")
+            assert progress_request["operation"] == "cron.progress"
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": progress_request["request_id"],
+                    "ok": True,
+                    "result": {
+                        "task_id": "task-1",
+                        "running": True,
+                        "waiting": False,
+                        "started_at": 1,
+                        "output": "half way through",
+                        "steps": [{"at": 2, "tool": "bash"}],
+                    },
+                }
+            )
+            watched = watching.result(timeout=2)
+            assert watched.status_code == 200
+            assert watched.json()["output"] == "half way through"
+            assert watched.json()["running"] is True
+
             # A schedule the agent cannot parse is the agent's verdict, not ours.
             rejecting = executor.submit(
                 client.post,
