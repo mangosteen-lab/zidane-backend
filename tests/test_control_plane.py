@@ -830,47 +830,6 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "# Deployment checks"
             )
 
-            importing_config = executor.submit(
-                client.post,
-                f"/api/v1/agents/{agent_id}/config-maps/import",
-                headers=headers,
-                json={"ids": [config.json()["config_map_id"]]},
-            )
-            config_import_request = agent_receive(ws)
-            assert config_import_request["operation"] == "config.import"
-            assert config_import_request["items"] == [
-                {
-                    "source_id": config.json()["config_map_id"],
-                    "name": "runtime",
-                    "title": "Runtime",
-                    "description": "Shared runtime settings.",
-                    "normal_values": {"LOG_LEVEL": "info"},
-                    "secret_values": ["MODEL_TOKEN"],
-                    "secret_entries": {"MODEL_TOKEN": "never-return-this"},
-                }
-            ]
-            ws.send_json(
-                {
-                    "type": "AGENT_DATA_RESULT",
-                    "request_id": config_import_request["request_id"],
-                    "ok": True,
-                    "result": {
-                        "items": [
-                            {
-                                "config_id": "local-config-1",
-                                "name": "runtime",
-                                "values": {"LOG_LEVEL": "info"},
-                                "source": {
-                                    "scope": "account",
-                                    "id": config.json()["config_map_id"],
-                                },
-                            }
-                        ]
-                    },
-                }
-            )
-            assert importing_config.result(timeout=2).status_code == 200
-
             getting_config = executor.submit(
                 client.get,
                 f"/api/v1/agents/{agent_id}/config-maps/local-config-1",
@@ -1167,16 +1126,6 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"]["error"]["code"] == "skill.duplicate_name"
 
-        # An agent outside the list cannot import either kind.
-        for path, body in (
-            ("skills/import", {"ids": [skill.json()["skill_id"]]}),
-            ("config-maps/import", {"ids": [config.json()["config_map_id"]]}),
-        ):
-            refused = client.post(
-                f"/api/v1/agents/{denied_id}/{path}", headers=headers, json=body
-            )
-            assert refused.status_code == 403
-            assert refused.json()["detail"]["error"]["code"].endswith("not_visible")
         refused_sync = client.post(
             f"/api/v1/agents/{denied_id}/sync",
             headers=headers,
@@ -1424,3 +1373,55 @@ def test_account_resources_round_trip_through_a_git_repository(
         item["name"]
         for item in client.get("/api/v1/skills", headers=headers).json()["items"]
     ]
+
+
+def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
+    """GitLab hangs branches off `/repository/`; GitHub does not. Cover both shapes."""
+    import httpx
+
+    from app import skill_repository
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # raw_path, not path: the project id is URL-encoded and `path` decodes it.
+        route = request.url.raw_path.decode().split("?")[0]
+        seen.append(route)
+        project = "/api/v4/projects/qhu%2Fmstr-dev-skills"
+        if route == project:
+            return httpx.Response(200, json={"default_branch": "master"})
+        if route == f"{project}/repository/branches":
+            return httpx.Response(200, json=[{"name": "master"}, {"name": "dev"}])
+        # Anything else is a path this client should never ask for.
+        return httpx.Response(404, json={})
+
+    async def fake_open(self):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(skill_repository.SkillRepository, "_open", fake_open)
+
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "gitlab@example.test", "password": "gitlab-password-1"},
+        ).json()["access_token"]
+    }
+    # A public repository needs no token at all.
+    configured = client.put(
+        "/api/v1/skill-repository",
+        headers=headers,
+        json={
+            "url": "http://tec-l-1203160.labs.microstrategy.com/qhu/mstr-dev-skills",
+            "visibility": "public",
+        },
+    )
+    assert configured.status_code == 200
+    assert configured.json()["provider"] == "gitlab"
+    assert configured.json()["token_configured"] is False
+
+    listed = client.get("/api/v1/skill-repository/branches", headers=headers)
+    assert listed.status_code == 200
+    assert listed.json() == {"default_branch": "master", "branches": ["dev", "master"]}
+    # The bug this covers: /projects/:id/branches is not a GitLab endpoint.
+    assert "/api/v4/projects/qhu%2Fmstr-dev-skills/branches" not in seen

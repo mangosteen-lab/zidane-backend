@@ -508,10 +508,6 @@ class AgentConfigWrite(BaseModel):
     secret_entries: dict[str, str | None] = Field(default_factory=dict, max_length=500)
 
 
-class AgentImportSelection(BaseModel):
-    ids: list[str] = Field(min_length=1, max_length=100)
-
-
 class LLMProfileWrite(BaseModel):
     """Relayed verbatim to the agent, which owns and validates the real record.
 
@@ -592,7 +588,9 @@ class ImportRequest(BaseModel):
 class SkillRepositoryWrite(BaseModel):
     url: str = Field(min_length=1, max_length=2_000)
     provider: Literal["github", "gitlab"] | None = None
-    # Null keeps the token already stored, the same way a secret entry does.
+    # A public repository can be read without a token; writing to one still needs it.
+    visibility: Literal["public", "private"] = "private"
+    # Null keeps the token already stored, the same way a secret value does.
     token: str | None = Field(default=None, max_length=2_000)
     default_branch: str | None = Field(default=None, max_length=200)
 
@@ -1446,29 +1444,6 @@ async def delete_agent_skill(
     return {"deleted": True}
 
 
-@app.post("/api/v1/agents/{agent_id}/skills/import")
-async def import_agent_skills(
-    agent_id: str,
-    body: AgentImportSelection,
-    p: Principal = Depends(principal),
-):
-    items = []
-    for skill_id in dict.fromkeys(body.ids):
-        row = await shared_account_row(
-            "skills", skill_id, p.user_id, agent_id, "skill", "skill"
-        )
-        items.append(
-            {
-                "source_id": row["id"],
-                "name": row["name"],
-                "content": row["content"],
-            }
-        )
-    if len(json.dumps(items).encode()) > 1_500_000:
-        fail(413, "agent.import_too_large", "selected skills are too large")
-    return await agent_storage_request(agent_id, p, "skill.import", items=items)
-
-
 @app.get("/api/v1/agents/{agent_id}/config-maps")
 async def list_agent_config_maps(agent_id: str, p: Principal = Depends(principal)):
     return await agent_storage_request(agent_id, p, "config.list")
@@ -1520,39 +1495,6 @@ async def delete_agent_config_map(
     if not result.get("deleted"):
         fail(404, "agent.config_not_found", "agent configuration not found")
     return {"deleted": True}
-
-
-@app.post("/api/v1/agents/{agent_id}/config-maps/import")
-async def import_agent_config_maps(
-    agent_id: str,
-    body: AgentImportSelection,
-    p: Principal = Depends(principal),
-):
-    items = []
-    for map_id in dict.fromkeys(body.ids):
-        row = await shared_account_row(
-            "config_maps", map_id, p.user_id, agent_id, "config_map", "config map"
-        )
-        items.append(
-            {
-                "source_id": row["id"],
-                "name": row["name"],
-                "title": row.get("title") or row["name"],
-                "description": row.get("description", ""),
-                "normal_values": row.get("normal_values") or {},
-                "secret_values": sorted(stored_secret_values(row)),
-                # Decrypted only to cross the authenticated agent channel, where the
-                # agent writes them into its own config-maps/.env.
-                "secret_entries": decrypt_secret_values(row),
-            }
-        )
-    if len(json.dumps(items).encode()) > 1_500_000:
-        fail(413, "agent.import_too_large", "selected configuration maps are too large")
-    try:
-        return await agent_storage_request(agent_id, p, "config.import", items=items)
-    finally:
-        for item in items:
-            item["secret_entries"] = {}
 
 
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")
@@ -2455,8 +2397,11 @@ def repository_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "url": row["url"],
         "provider": row["provider"],
+        "visibility": row.get("visibility", "private"),
         "default_branch": row.get("default_branch") or "",
         "token_configured": bool(row.get("token")),
+        "last_export": row.get("last_export"),
+        "last_import": row.get("last_import"),
         "updated_at": row["updated"],
     }
 
@@ -2467,9 +2412,11 @@ async def configured_repository(
     row = await store.find_one("skill_repositories", {"user_id": user_id})
     if not row:
         fail(404, "repository.not_configured", "configure a skill repository first")
-    if not row.get("token"):
-        fail(409, "repository.no_token", "the skill repository has no access token")
-    token = store.crypto.decrypt(row["token"].encode()).decode()
+    token = (
+        store.crypto.decrypt(row["token"].encode()).decode() if row.get("token") else ""
+    )
+    if not token and row.get("visibility") != "public":
+        fail(409, "repository.no_token", "the repository has no access token")
     try:
         client = skill_repository.SkillRepository(row["url"], token, row["provider"])
     except skill_repository.RepositoryError as error:
@@ -2486,8 +2433,11 @@ async def read_skill_repository(p: Principal = Depends(principal)):
         else {
             "url": "",
             "provider": "",
+            "visibility": "private",
             "default_branch": "",
             "token_configured": False,
+            "last_export": None,
+            "last_import": None,
             "updated_at": 0,
         }
     )
@@ -2502,18 +2452,26 @@ async def write_skill_repository(
     except skill_repository.RepositoryError as error:
         repository_failure(error)
     existing = await store.find_one("skill_repositories", {"user_id": p.user_id})
-    if body.token is None and not (existing and existing.get("token")):
+    stored_token = existing.get("token") if existing else None
+    if body.token is None and not stored_token and body.visibility != "public":
         fail(
-            400, "repository.token_required", "an access token is needed the first time"
+            400,
+            "repository.token_required",
+            "a private repository needs an access token",
         )
+    if body.token is not None:
+        token = (
+            store.crypto.encrypt(body.token.encode()).decode() if body.token else None
+        )
+    else:
+        token = stored_token
     fields = {
         "user_id": p.user_id,
         "url": body.url.strip(),
         "provider": remote["provider"],
+        "visibility": body.visibility,
         "default_branch": (body.default_branch or "").strip(),
-        "token": store.crypto.encrypt(body.token.encode()).decode()
-        if body.token is not None
-        else existing["token"],
+        "token": token,
         "updated": now(),
     }
     row_id = existing["id"] if existing else ident()
@@ -2577,11 +2535,12 @@ async def export_account_to_repository(
         result = await client.push(branch, base, files, body.message)
     except skill_repository.RepositoryError as error:
         repository_failure(error)
-    return {
-        "skills": len(skills),
-        "config_maps": len(config_maps),
-        **result,
-    }
+    await store.update(
+        "skill_repositories",
+        row["id"],
+        {"last_export": {"at": now(), "branch": branch}},
+    )
+    return {"skills": len(skills), "config_maps": len(config_maps), **result}
 
 
 @app.post("/api/v1/account/import", status_code=200)
@@ -2589,7 +2548,7 @@ async def import_account_from_repository(
     body: SkillPullRequest, p: Principal = Depends(principal)
 ):
     """Pull a branch's skills and config maps in: the branch wins, nothing is deleted."""
-    _, client = await configured_repository(p.user_id)
+    row, client = await configured_repository(p.user_id)
     try:
         branch = skill_repository.valid_branch(body.branch)
         incoming = await client.pull(branch)
@@ -2672,6 +2631,11 @@ async def import_account_from_repository(
                 ],
             }
         )
+    await store.update(
+        "skill_repositories",
+        row["id"],
+        {"last_import": {"at": now(), "branch": branch}},
+    )
     return {"branch": branch, "counts": counts, "items": items}
 
 

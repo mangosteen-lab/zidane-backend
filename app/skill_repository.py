@@ -107,12 +107,11 @@ def parse_remote(url: str, provider: str | None = None) -> dict[str, Any]:
 
 
 def _auth_headers(remote: dict[str, Any], token: str) -> dict[str, str]:
+    """A public repository reads fine unauthenticated; writing always needs a token."""
     if remote["provider"] == "github":
-        return {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        }
-    return {"PRIVATE-TOKEN": token}
+        accept = {"Accept": "application/vnd.github+json"}
+        return {"Authorization": f"Bearer {token}", **accept} if token else accept
+    return {"PRIVATE-TOKEN": token} if token else {}
 
 
 def _fail_for(response: httpx.Response, action: str) -> RepositoryError:
@@ -188,8 +187,15 @@ class SkillRepository:
     async def branches(self) -> dict[str, Any]:
         client = await self._open()
         try:
+            # GitHub hangs branches off the repository; GitLab off its repository
+            # sub-resource. `/projects/:id/branches` simply does not exist.
             listing = await self._request(
-                client, "GET", "/branches?per_page=100", "listing branches"
+                client,
+                "GET",
+                "/branches?per_page=100"
+                if self.provider == "github"
+                else "/repository/branches?per_page=100",
+                "listing branches",
             )
             details = await self._request(client, "GET", "", "reading the project")
         finally:
