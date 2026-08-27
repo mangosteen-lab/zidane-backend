@@ -26,6 +26,7 @@ import httpx
 
 SKILLS_DIRECTORY = "skills"
 CONFIG_MAPS_DIRECTORY = "config-maps"
+KNOWLEDGE_DIRECTORY = "knowledge"
 MAX_FILE_BYTES = 1_000_000
 MAX_FILES = 2_000
 SAFE_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
@@ -210,20 +211,29 @@ class SkillRepository:
         }
 
     async def push(
-        self, branch: str, base: str, files: dict[str, str], message: str
+        self,
+        branch: str,
+        base: str,
+        files: dict[str, str],
+        message: str,
+        binaries: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        """`files` are text; `binaries` are base64, because an image is not text."""
+        binaries = binaries or {}
         client = await self._open()
         try:
             if self.provider == "github":
-                await self._push_github(client, branch, base, files, message)
+                await self._push_github(client, branch, base, files, binaries, message)
             else:
-                await self._push_gitlab(client, branch, base, files, message)
+                await self._push_gitlab(client, branch, base, files, binaries, message)
         finally:
             if client is not self._client:
                 await client.aclose()
-        return {"branch": branch, "base": base, "files": sorted(files)}
+        return {"branch": branch, "base": base, "files": sorted([*files, *binaries])}
 
-    async def _push_github(self, client, branch, base, files, message) -> None:
+    async def _push_github(
+        self, client, branch, base, files, binaries, message
+    ) -> None:
         head = await self._request(
             client, "GET", f"/git/ref/heads/{base}", f"reading {base}"
         )
@@ -239,10 +249,7 @@ class SkillRepository:
             json={
                 # Keeping base_tree means an export only touches the files it writes.
                 "base_tree": commit.json()["tree"]["sha"],
-                "tree": [
-                    {"path": path, "mode": "100644", "type": "blob", "content": content}
-                    for path, content in sorted(files.items())
-                ],
+                "tree": await self._tree_entries(client, files, binaries),
             },
         )
         created = await self._request(
@@ -279,9 +286,51 @@ class SkillRepository:
                 json={"ref": f"refs/heads/{branch}", "sha": commit_sha},
             )
 
-    async def _push_gitlab(self, client, branch, base, files, message) -> None:
+    async def _tree_entries(self, client, files, binaries) -> list[dict[str, Any]]:
+        entries = [
+            {"path": path, "mode": "100644", "type": "blob", "content": content}
+            for path, content in sorted(files.items())
+        ]
+        # A tree entry carries text; anything binary has to become a blob first.
+        for path, data in sorted(binaries.items()):
+            blob = await self._request(
+                client,
+                "POST",
+                "/git/blobs",
+                f"writing {path}",
+                json={"content": data, "encoding": "base64"},
+            )
+            entries.append(
+                {
+                    "path": path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": blob.json()["sha"],
+                }
+            )
+        return entries
+
+    async def _push_gitlab(
+        self, client, branch, base, files, binaries, message
+    ) -> None:
         # GitLab has no upsert action, so each path needs to be classified first.
         actions = []
+        for path, data in sorted(binaries.items()):
+            probe = await client.request(
+                "GET",
+                self._url(
+                    f"/repository/files/{quote(path, safe='')}?ref={quote(base, safe='')}"
+                ),
+                headers=_auth_headers(self.remote, self.token),
+            )
+            actions.append(
+                {
+                    "action": "update" if probe.status_code == 200 else "create",
+                    "file_path": path,
+                    "content": data,
+                    "encoding": "base64",
+                }
+            )
         for path, content in sorted(files.items()):
             probe = await client.request(
                 "GET",
@@ -336,9 +385,13 @@ class SkillRepository:
         return response.text
 
     async def list_directory(
-        self, client: httpx.AsyncClient, path: str, branch: str
+        self,
+        client: httpx.AsyncClient,
+        path: str,
+        branch: str,
+        directories: bool = False,
     ) -> list[str]:
-        """File names directly under `path`, or an empty list when it is absent."""
+        """Names directly under `path` — files, or directories — empty when absent."""
         if self.provider == "github":
             response = await client.request(
                 "GET",
@@ -351,7 +404,8 @@ class SkillRepository:
                 raise _fail_for(response, f"listing {path}")
             body = response.json()
             entries = body if isinstance(body, list) else []
-            return [str(item["name"]) for item in entries if item.get("type") == "file"]
+            wanted = "dir" if directories else "file"
+            return [str(item["name"]) for item in entries if item.get("type") == wanted]
         response = await client.request(
             "GET",
             self._url(
@@ -364,9 +418,73 @@ class SkillRepository:
             return []
         if response.status_code >= 400:
             raise _fail_for(response, f"listing {path}")
+        wanted = "tree" if directories else "blob"
         return [
-            str(item["name"]) for item in response.json() if item.get("type") == "blob"
+            str(item["name"]) for item in response.json() if item.get("type") == wanted
         ]
+
+    async def read_binary(
+        self, client: httpx.AsyncClient, path: str, branch: str
+    ) -> str:
+        """One file as base64, for the images an article carries."""
+        if self.provider == "github":
+            response = await self._request(
+                client,
+                "GET",
+                f"/contents/{quote(path)}?ref={quote(branch, safe='')}",
+                f"reading {path}",
+            )
+            body = response.json()
+            if body.get("encoding") != "base64":
+                raise RepositoryError(
+                    502, "repository.upstream_error", f"unexpected encoding for {path}"
+                )
+            return "".join(str(body["content"]).split())
+        response = await self._request(
+            client,
+            "GET",
+            f"/repository/files/{quote(path, safe='')}/raw?ref={quote(branch, safe='')}",
+            f"reading {path}",
+        )
+        return base64.b64encode(response.content).decode()
+
+    async def _pull_knowledge(
+        self,
+        client,
+        prefix: str,
+        parent_id: str | None,
+        branch: str,
+        found: list[dict[str, Any]],
+    ) -> None:
+        """Walk the tree: a directory is an article, and may hold more beneath it."""
+        if len(found) > MAX_FILES:
+            return
+        for entry in await self.list_directory(
+            client, prefix, branch, directories=True
+        ):
+            directory = f"{prefix}/{entry}"
+            names = await self.list_directory(client, directory, branch)
+            markdown = next((name for name in names if name.endswith(".md")), None)
+            if not markdown:
+                continue
+            path = f"{directory}/{markdown}"
+            article = _knowledge_document(
+                path, await self.read_file(client, path, branch)
+            )
+            article["id"] = article["id"] or entry
+            article["parent_id"] = parent_id
+            article["assets"] = [
+                {
+                    "name": name,
+                    "data": await self.read_binary(
+                        client, f"{directory}/{name}", branch
+                    ),
+                }
+                for name in names
+                if not name.endswith(".md")
+            ]
+            found.append(article)
+            await self._pull_knowledge(client, directory, article["id"], branch, found)
 
     async def pull(self, branch: str) -> dict[str, list[dict[str, Any]]]:
         """Everything the branch holds under `skills/` and `config-maps/`."""
@@ -410,14 +528,52 @@ class SkillRepository:
                         "path": path,
                     }
                 )
-            if len(skills) + len(config_maps) > MAX_FILES:
+            knowledge: list[dict[str, Any]] = []
+            await self._pull_knowledge(
+                client, KNOWLEDGE_DIRECTORY, None, branch, knowledge
+            )
+            if len(skills) + len(config_maps) + len(knowledge) > MAX_FILES:
                 raise RepositoryError(
                     400, "repository.too_many_files", "the branch holds too many files"
                 )
-            return {"skills": skills, "config_maps": config_maps}
+            return {
+                "skills": skills,
+                "config_maps": config_maps,
+                "knowledge": knowledge,
+            }
         finally:
             if client is not self._client:
                 await client.aclose()
+
+
+def _knowledge_document(path: str, raw: str) -> dict[str, Any]:
+    """Frontmatter plus content. Some articles use `name`, some `title`; accept both."""
+    match = re.match(r"^---\s*\n(.*?)\n---\n?(.*)$", raw, re.DOTALL)
+    if not match:
+        raise RepositoryError(
+            400, "repository.invalid_knowledge", f"{path} has no frontmatter"
+        )
+    meta: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        key, separator, value = line.partition(":")
+        if separator:
+            meta[key.strip()] = value.strip()
+    tags = re.match(r"^\[(.*)\]$", meta.get("tags", ""))
+    name = meta.get("name") or meta.get("title") or ""
+    if not name:
+        raise RepositoryError(
+            400, "repository.invalid_knowledge", f"{path} has no name"
+        )
+    article_id = meta.get("id", "")
+    return {
+        "id": article_id if SAFE_STEM.fullmatch(article_id) else "",
+        "name": name[:200],
+        "description": meta.get("description", "")[:2_000],
+        "tags": [tag.strip() for tag in tags.group(1).split(",") if tag.strip()]
+        if tags
+        else [],
+        "content": match.group(2),
+    }
 
 
 def _config_map_document(path: str, raw: str) -> dict[str, Any]:
@@ -449,6 +605,39 @@ def _config_map_document(path: str, raw: str) -> dict[str, Any]:
         "normal_values": {key: str(value) for key, value in normal.items()},
         "secret_values": [key for key in secrets],
     }
+
+
+def knowledge_markdown(article: dict[str, Any]) -> str:
+    """Frontmatter plus content, exactly as the repository in the wild writes it."""
+    tags = ", ".join(str(tag) for tag in article.get("tags") or [])
+    lines = [
+        "---",
+        f"id: {article['id']}",
+        f"name: {article['name']}",
+        f"description: {article.get('description', '')}",
+    ]
+    if tags:
+        lines.append(f"tags: [{tags}]")
+    lines.append("---")
+    return "\n".join(lines) + "\n" + (article.get("content") or "")
+
+
+def knowledge_paths(
+    articles: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Directory per article, nested under its parent, keyed by article id."""
+    by_parent: dict[str | None, list[dict[str, Any]]] = {}
+    for article in articles:
+        by_parent.setdefault(article.get("parent_id"), []).append(article)
+    paths: dict[str, str] = {}
+    frontier = [(None, KNOWLEDGE_DIRECTORY)]
+    while frontier:
+        parent, prefix = frontier.pop()
+        for article in sorted(by_parent.get(parent, []), key=lambda item: item["name"]):
+            directory = f"{prefix}/{article['id']}"
+            paths[article["id"]] = directory
+            frontier.append((article["id"], directory))
+    return paths
 
 
 def build_files(

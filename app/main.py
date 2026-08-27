@@ -488,6 +488,23 @@ class Mapping(AccountScope):
     secret_values: dict[str, str | None] = Field(default_factory=dict, max_length=500)
 
 
+class KnowledgeWrite(AccountScope):
+    """A knowledge article: frontmatter plus markdown, and a place in a tree."""
+
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2_000)
+    tags: list[str] = Field(default_factory=list, max_length=50)
+    content: str = Field(default="", max_length=1_000_000)
+    parent_id: str | None = None
+
+
+class KnowledgeAssetWrite(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+    # Base64, because an image has to survive JSON and MongoDB alike.
+    data: str = Field(min_length=1, max_length=8_000_000)
+    content_type: str = Field(default="application/octet-stream", max_length=120)
+
+
 class SkillWrite(AccountScope):
     name: str = Field(min_length=1, max_length=120)
     content: str = Field(min_length=1, max_length=1_000_000)
@@ -551,15 +568,6 @@ class LLMAuthStart(BaseModel):
 class LLMAuthInput(BaseModel):
     prompt_id: str = Field(min_length=1, max_length=120)
     value: str = Field(max_length=20_000)
-
-
-class KnowledgeSourceWrite(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    kind: Literal["github", "notion", "confluence", "http"]
-    url: str = Field(min_length=1, max_length=2_000)
-    secret_value: str | None = Field(default=None, max_length=120)
-    refresh_minutes: int = Field(default=60, ge=5, le=10_080)
-    config: dict[str, Any] = Field(default_factory=dict)
 
 
 class MemoryWrite(BaseModel):
@@ -1054,73 +1062,6 @@ async def prompt_profile_id(agent: dict[str, Any], requested: str | None) -> str
     return requested or ""
 
 
-def knowledge_source_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "source_id": row["id"],
-        "name": row["name"],
-        "kind": row["kind"],
-        "url": row["url"],
-        "secret_value": row.get("secret_value"),
-        "refresh_minutes": row["refresh_minutes"],
-        "config": row.get("config", {}),
-        "agent_id": row.get("agent_id"),
-        "status": row.get("status", "pending"),
-        "document_count": row.get("document_count", 0),
-        "last_sync": row.get("last_sync"),
-        "last_error": row.get("last_error"),
-        "created": row["created"],
-        "updated": row["updated"],
-    }
-
-
-async def validate_knowledge_source(
-    body: KnowledgeSourceWrite, user_id: str, agent_id: str
-) -> None:
-    parsed = urlparse(body.url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        fail(400, "knowledge.invalid_url", "knowledge source must use HTTP(S)")
-    if parsed.username or parsed.password:
-        fail(
-            400,
-            "knowledge.invalid_url",
-            "knowledge source URL cannot contain credentials",
-        )
-    if body.kind == "github" and parsed.hostname not in {
-        "github.com",
-        "www.github.com",
-        "api.github.com",
-    }:
-        fail(400, "knowledge.invalid_github_url", "GitHub sources must use github.com")
-    del user_id, agent_id
-    if body.secret_value and not SAFE_ENV_KEY.fullmatch(body.secret_value):
-        fail(400, "knowledge.invalid_secret_value", "unsafe secret value name")
-    if any(
-        any(
-            word in str(key).lower()
-            for word in ("secret", "token", "password", "api_key")
-        )
-        for key in body.config
-    ):
-        fail(
-            400,
-            "knowledge.secret_in_config",
-            "name a config map secret value instead of putting credentials in config",
-        )
-
-
-async def knowledge_command(source: dict[str, Any]) -> dict[str, Any]:
-    """The credential is named, never carried: the agent reads it from its environment."""
-    return {
-        "source_id": source["id"],
-        "name": source["name"],
-        "kind": source["kind"],
-        "url": source["url"],
-        "secret_value": source.get("secret_value"),
-        "refresh_minutes": source["refresh_minutes"],
-        "config": source.get("config", {}),
-    }
-
-
 @app.get("/api/v1/agents")
 async def list_agents(p: Principal = Depends(principal)):
     rows = await store.find_many("agents", {"user_id": p.user_id}, sort=[("name", 1)])
@@ -1181,7 +1122,6 @@ async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
     await store.delete_many("llm_auth_flows", {"agent_id": agent_id})
-    await store.delete_many("knowledge_sources", {"agent_id": agent_id})
     await store.delete_many("agent_sessions", {"agent_id": agent_id})
     await store.delete("agents", agent_id)
     plane.connections.pop(agent_id, None)
@@ -2069,96 +2009,182 @@ async def select_llm_profile(
     )
 
 
-@app.get("/api/v1/agents/{agent_id}/knowledge-sources")
-async def list_knowledge_sources(agent_id: str, p: Principal = Depends(principal)):
-    await owned_agent(agent_id, p)
-    rows = await store.find_many(
-        "knowledge_sources", {"agent_id": agent_id}, sort=[("name", 1)]
+def knowledge_payload(
+    row: dict[str, Any], assets: list[str] | None = None
+) -> dict[str, Any]:
+    return {
+        "knowledge_id": row["id"],
+        "parent_id": row.get("parent_id"),
+        "name": row["name"],
+        "description": row.get("description", ""),
+        "tags": row.get("tags", []),
+        "content": row.get("content", ""),
+        "assets": assets if assets is not None else [],
+        "visibility": row.get("visibility", "all"),
+        "agent_ids": row.get("agent_ids", []),
+        "updated_at": row["updated"],
+    }
+
+
+async def owned_knowledge(knowledge_id: str, p: Principal) -> dict[str, Any]:
+    row = await store.find_one("knowledge", {"id": knowledge_id})
+    if not row:
+        fail(404, "knowledge.not_found", "knowledge article not found")
+    owner(row["user_id"], p)
+    return row
+
+
+async def knowledge_descendants(article_id: str, user_id: str) -> list[str]:
+    """Every article beneath one, so a delete or a sync can take the whole branch."""
+    found, frontier = [], [article_id]
+    while frontier:
+        parent = frontier.pop()
+        for row in await store.find_many(
+            "knowledge", {"user_id": user_id, "parent_id": parent}
+        ):
+            found.append(row["id"])
+            frontier.append(row["id"])
+        if len(found) > 5_000:
+            break
+    return found
+
+
+async def knowledge_asset_names(article_id: str) -> list[str]:
+    return sorted(
+        row["name"]
+        for row in await store.find_many(
+            "knowledge_assets", {"knowledge_id": article_id}
+        )
     )
-    return {"items": [knowledge_source_payload(row) for row in rows]}
 
 
-@app.post("/api/v1/agents/{agent_id}/knowledge-sources", status_code=201)
-async def create_knowledge_source(
-    agent_id: str,
-    body: KnowledgeSourceWrite,
-    p: Principal = Depends(principal),
-):
-    await owned_agent(agent_id, p)
-    await validate_knowledge_source(body, p.user_id, agent_id)
+@app.get("/api/v1/knowledge")
+async def list_knowledge(p: Principal = Depends(principal)):
+    """The whole tree, flat. It is small, and the browser needs all of it to nest."""
+    rows = await store.find_many(
+        "knowledge", {"user_id": p.user_id}, sort=[("name", 1)]
+    )
+    assets = {}
+    for row in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
+        assets.setdefault(row["knowledge_id"], []).append(row["name"])
+    return {
+        "items": [
+            knowledge_payload(row, sorted(assets.get(row["id"], []))) | {"content": ""}
+            for row in rows
+        ]
+    }
+
+
+@app.get("/api/v1/knowledge/{knowledge_id}")
+async def read_knowledge(knowledge_id: str, p: Principal = Depends(principal)):
+    row = await owned_knowledge(knowledge_id, p)
+    return knowledge_payload(row, await knowledge_asset_names(knowledge_id))
+
+
+@app.post("/api/v1/knowledge", status_code=201)
+async def create_knowledge(body: KnowledgeWrite, p: Principal = Depends(principal)):
+    await validate_account_scope(body, p.user_id)
+    if body.parent_id:
+        await owned_knowledge(body.parent_id, p)
     timestamp = now()
-    source = {
+    row = {
         "id": ident(),
         "user_id": p.user_id,
-        **body.model_dump(),
-        "agent_id": agent_id,
-        "status": "pending",
-        "document_count": 0,
-        "last_sync": None,
-        "last_error": None,
+        "parent_id": body.parent_id,
+        "name": body.name,
+        "description": body.description,
+        "tags": list(dict.fromkeys(body.tags)),
+        "content": body.content,
+        **account_scope_fields(body),
         "created": timestamp,
         "updated": timestamp,
     }
-    await store.insert("knowledge_sources", source)
-    return knowledge_source_payload(source)
+    await store.insert("knowledge", row)
+    return knowledge_payload(row, [])
 
 
-@app.put("/api/v1/agents/{agent_id}/knowledge-sources/{source_id}")
-async def update_knowledge_source(
-    agent_id: str,
-    source_id: str,
-    body: KnowledgeSourceWrite,
+@app.put("/api/v1/knowledge/{knowledge_id}")
+async def update_knowledge(
+    knowledge_id: str, body: KnowledgeWrite, p: Principal = Depends(principal)
+):
+    row = await owned_knowledge(knowledge_id, p)
+    await validate_account_scope(body, p.user_id)
+    if body.parent_id:
+        if (
+            body.parent_id == knowledge_id
+            or body.parent_id in await knowledge_descendants(knowledge_id, p.user_id)
+        ):
+            fail(400, "knowledge.cycle", "an article cannot be filed under itself")
+        await owned_knowledge(body.parent_id, p)
+    fields = {
+        "parent_id": body.parent_id,
+        "name": body.name,
+        "description": body.description,
+        "tags": list(dict.fromkeys(body.tags)),
+        "content": body.content,
+        **account_scope_fields(body),
+        "updated": now(),
+    }
+    await store.update("knowledge", knowledge_id, fields)
+    return knowledge_payload(
+        {**row, **fields}, await knowledge_asset_names(knowledge_id)
+    )
+
+
+@app.delete("/api/v1/knowledge/{knowledge_id}")
+async def delete_knowledge(knowledge_id: str, p: Principal = Depends(principal)):
+    """Deleting an article takes the branch beneath it, and every image with it."""
+    await owned_knowledge(knowledge_id, p)
+    doomed = [knowledge_id, *await knowledge_descendants(knowledge_id, p.user_id)]
+    for article_id in doomed:
+        await store.delete_many("knowledge_assets", {"knowledge_id": article_id})
+        await store.delete("knowledge", article_id)
+    return {"deleted": len(doomed)}
+
+
+@app.put("/api/v1/knowledge/{knowledge_id}/assets/{name}")
+async def put_knowledge_asset(
+    knowledge_id: str,
+    name: str,
+    body: KnowledgeAssetWrite,
     p: Principal = Depends(principal),
 ):
-    await owned_agent(agent_id, p)
-    source = await store.find_one(
-        "knowledge_sources", {"id": source_id, "agent_id": agent_id}
+    await owned_knowledge(knowledge_id, p)
+    if name != body.name:
+        fail(400, "knowledge.asset_mismatch", "the asset name does not match the path")
+    try:
+        raw = base64.b64decode(body.data, validate=True)
+    except ValueError:
+        fail(400, "knowledge.invalid_asset", "asset data must be base64")
+    existing = await store.find_one(
+        "knowledge_assets", {"knowledge_id": knowledge_id, "name": name}
     )
-    if not source:
-        fail(404, "knowledge.source_not_found", "knowledge source not found")
-    await validate_knowledge_source(body, p.user_id, agent_id)
-    fields = {**body.model_dump(), "updated": now(), "status": "stale"}
-    await store.update("knowledge_sources", source_id, fields)
-    return knowledge_source_payload({**source, **fields})
-
-
-@app.delete("/api/v1/agents/{agent_id}/knowledge-sources/{source_id}")
-async def delete_knowledge_source(
-    agent_id: str, source_id: str, p: Principal = Depends(principal)
-):
-    await owned_agent(agent_id, p)
-    source = await store.find_one(
-        "knowledge_sources", {"id": source_id, "agent_id": agent_id}
-    )
-    if not source:
-        fail(404, "knowledge.source_not_found", "knowledge source not found")
-    await plane.send(agent_id, "REMOVE_KNOWLEDGE_SOURCE", source_id=source_id)
-    await store.delete("knowledge_sources", source_id)
-    return {"deleted": True}
-
-
-@app.post(
-    "/api/v1/agents/{agent_id}/knowledge-sources/{source_id}/sync",
-    status_code=202,
-)
-async def sync_knowledge_source(
-    agent_id: str, source_id: str, p: Principal = Depends(principal)
-):
-    await owned_agent(agent_id, p)
-    source = await store.find_one(
-        "knowledge_sources", {"id": source_id, "agent_id": agent_id}
-    )
-    if not source:
-        fail(404, "knowledge.source_not_found", "knowledge source not found")
+    fields = {
+        "user_id": p.user_id,
+        "knowledge_id": knowledge_id,
+        "name": name,
+        "content_type": body.content_type,
+        "data": body.data,
+        "size": len(raw),
+        "updated": now(),
+    }
     await store.update(
-        "knowledge_sources",
-        source_id,
-        {"status": "pending", "updated": now()},
+        "knowledge_assets", existing["id"] if existing else ident(), fields, upsert=True
     )
-    sent = await plane.send(
-        agent_id, "APPLY_KNOWLEDGE_SOURCE", **(await knowledge_command(source))
+    return {"name": name, "size": len(raw)}
+
+
+@app.delete("/api/v1/knowledge/{knowledge_id}/assets/{name}")
+async def delete_knowledge_asset(
+    knowledge_id: str, name: str, p: Principal = Depends(principal)
+):
+    await owned_knowledge(knowledge_id, p)
+    removed = await store.delete_many(
+        "knowledge_assets", {"knowledge_id": knowledge_id, "name": name}
     )
-    return {"source_id": source_id, "status": "syncing" if sent else "queued"}
+    if not removed:
+        fail(404, "knowledge.asset_not_found", "asset not found")
+    return {"deleted": True}
 
 
 @app.get("/api/v1/skills")
@@ -2429,7 +2455,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
     agent has never imported are left alone; importing stays an explicit choice.
     """
     await owned_agent(agent_id, p)
-    skills, configs = [], []
+    skills, configs, knowledge = [], [], []
     for row in await store.find_many("skills", {"user_id": p.user_id}):
         if visible_to_agent(row, agent_id):
             skills.append(
@@ -2452,7 +2478,25 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     "secret_entries": decrypt_secret_values(row),
                 }
             )
-    payload = {"k": skills, "c": configs}
+    assets: dict[str, list[dict[str, str]]] = {}
+    for row in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
+        assets.setdefault(row["knowledge_id"], []).append(
+            {"name": row["name"], "data": row["data"]}
+        )
+    for row in await store.find_many("knowledge", {"user_id": p.user_id}):
+        if visible_to_agent(row, agent_id):
+            knowledge.append(
+                {
+                    "id": row["id"],
+                    "parent_id": row.get("parent_id"),
+                    "name": row["name"],
+                    "description": row.get("description", ""),
+                    "tags": row.get("tags", []),
+                    "content": row.get("content", ""),
+                    "assets": assets.get(row["id"], []),
+                }
+            )
+    payload = {"k": skills, "c": configs, "n": knowledge}
     if len(json.dumps(payload).encode()) > 1_500_000:
         fail(
             413,
@@ -2466,6 +2510,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
             "account.refresh",
             skills=skills,
             configs=configs,
+            knowledge=knowledge,
         )
     finally:
         for item in configs:
@@ -2925,8 +2970,12 @@ async def export_account_to_repository(
             "config_maps", {"user_id": p.user_id}, sort=[("name", 1)]
         )
     ]
-    if not skills and not config_maps:
+    articles = await store.find_many("knowledge", {"user_id": p.user_id})
+    if not skills and not config_maps and not articles:
         fail(409, "repository.nothing_to_export", "this account has nothing to export")
+    assets: dict[str, list[dict[str, str]]] = {}
+    for asset in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
+        assets.setdefault(asset["knowledge_id"], []).append(asset)
     try:
         branch = skill_repository.valid_branch(body.branch)
         base = skill_repository.valid_branch(
@@ -2935,7 +2984,17 @@ async def export_account_to_repository(
             or (await client.branches())["default_branch"]
         )
         files = skill_repository.build_files(skills, config_maps)
-        result = await client.push(branch, base, files, body.message)
+        binaries: dict[str, str] = {}
+        paths = skill_repository.knowledge_paths(articles)
+        for article in articles:
+            directory = paths[article["id"]]
+            name = skill_repository.slug(article["name"])
+            files[f"{directory}/{name}.md"] = skill_repository.knowledge_markdown(
+                article
+            )
+            for asset in assets.get(article["id"], []):
+                binaries[f"{directory}/{asset['name']}"] = asset["data"]
+        result = await client.push(branch, base, files, body.message, binaries)
     except skill_repository.RepositoryError as error:
         repository_failure(error)
     await store.update(
@@ -2943,7 +3002,12 @@ async def export_account_to_repository(
         row["id"],
         {"last_export": {"at": now(), "branch": branch}},
     )
-    return {"skills": len(skills), "config_maps": len(config_maps), **result}
+    return {
+        "skills": len(skills),
+        "config_maps": len(config_maps),
+        "knowledge": len(articles),
+        **result,
+    }
 
 
 @app.post("/api/v1/account/import", status_code=200)
@@ -2961,6 +3025,7 @@ async def import_account_from_repository(
     counts = {
         "skills": {"created": 0, "updated": 0},
         "config_maps": {"created": 0, "updated": 0},
+        "knowledge": {"created": 0, "updated": 0},
     }
     items: list[dict[str, Any]] = []
     for record in incoming["skills"]:
@@ -3039,6 +3104,58 @@ async def import_account_from_repository(
         row["id"],
         {"last_import": {"at": now(), "branch": branch}},
     )
+    for record in incoming.get("knowledge", []):
+        existing = await store.find_one(
+            "knowledge", {"user_id": p.user_id, "id": record["id"]}
+        )
+        fields = {
+            "user_id": p.user_id,
+            "parent_id": record.get("parent_id"),
+            "name": record["name"],
+            "description": record["description"],
+            "tags": record["tags"],
+            "content": record["content"],
+            "updated": now(),
+        }
+        if existing:
+            await store.update("knowledge", record["id"], fields)
+        else:
+            # The repository's own id is kept, so a re-import updates in place rather
+            # than growing a second copy of the same article.
+            await store.update(
+                "knowledge",
+                record["id"],
+                {
+                    **fields,
+                    "visibility": "all",
+                    "agent_ids": [],
+                    "created": now(),
+                },
+                upsert=True,
+            )
+        counts["knowledge"]["updated" if existing else "created"] += 1
+        await store.delete_many("knowledge_assets", {"knowledge_id": record["id"]})
+        for asset in record.get("assets", []):
+            await store.insert(
+                "knowledge_assets",
+                {
+                    "id": ident(),
+                    "user_id": p.user_id,
+                    "knowledge_id": record["id"],
+                    "name": asset["name"],
+                    "content_type": "application/octet-stream",
+                    "data": asset["data"],
+                    "size": len(asset["data"]),
+                    "updated": now(),
+                },
+            )
+        items.append(
+            {
+                "kind": "knowledge",
+                "name": record["name"],
+                "outcome": "updated" if existing else "created",
+            }
+        )
     return {"branch": branch, "counts": counts, "items": items}
 
 
@@ -3198,14 +3315,6 @@ async def agent_socket(ws: WebSocket):
                         revision=current["agent_info_revision"],
                         **current["managed_info"],
                     )
-                for source in await store.find_many(
-                    "knowledge_sources", {"agent_id": agent_id}
-                ):
-                    await plane.send(
-                        agent_id,
-                        "APPLY_KNOWLEDGE_SOURCE",
-                        **(await knowledge_command(source)),
-                    )
                 continue
             if not agent_id:
                 await ws.close(code=1008)
@@ -3351,8 +3460,6 @@ async def agent_socket(ws: WebSocket):
                 "THREAD_DELETED",
                 "AGENT_INFO_APPLIED",
                 "AGENT_INFO_REJECTED",
-                "KNOWLEDGE_SYNCED",
-                "KNOWLEDGE_SYNC_FAILED",
             }:
                 await store.insert(
                     "agent_events",
@@ -3508,25 +3615,6 @@ async def agent_socket(ws: WebSocket):
                         message.get("import_id", ""),
                         {"status": message.get("status", "error")},
                     )
-                if kind in {"KNOWLEDGE_SYNCED", "KNOWLEDGE_SYNC_FAILED"}:
-                    source = await store.find_one(
-                        "knowledge_sources", {"id": message.get("source_id", "")}
-                    )
-                    if source and source.get("agent_id") == agent_id:
-                        await store.update(
-                            "knowledge_sources",
-                            source["id"],
-                            {
-                                "status": "ready"
-                                if kind == "KNOWLEDGE_SYNCED"
-                                else "error",
-                                "document_count": int(message.get("document_count", 0)),
-                                "last_sync": now(),
-                                "last_error": message.get("error")
-                                if kind == "KNOWLEDGE_SYNC_FAILED"
-                                else None,
-                            },
-                        )
     except WebSocketDisconnect:
         pass
     finally:

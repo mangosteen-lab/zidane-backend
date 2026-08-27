@@ -79,12 +79,6 @@ class MongoStore:
         await self.db.llm_auth_flows.create_index(
             [("agent_id", ASCENDING), ("created", ASCENDING)]
         )
-        await self.db.knowledge_sources.create_index(
-            [("agent_id", ASCENDING), ("name", ASCENDING)], unique=True
-        )
-        await self.db.knowledge_sources.create_index(
-            [("agent_id", ASCENDING), ("updated", ASCENDING)]
-        )
         await self.db.rooms.create_index(
             [("user_id", ASCENDING), ("is_default", ASCENDING)]
         )
@@ -97,6 +91,9 @@ class MongoStore:
         await self.db.prompt_deliveries.create_index(
             [("agent_id", ASCENDING), ("status", ASCENDING), ("created", ASCENDING)]
         )
+        await self.db.knowledge.create_index([("user_id", ASCENDING)])
+        await self.db.knowledge.create_index([("parent_id", ASCENDING)])
+        await self.db.knowledge_assets.create_index([("knowledge_id", ASCENDING)])
         await self.db.threads.create_index(
             [("agent_id", ASCENDING), ("last_activity", DESCENDING)]
         )

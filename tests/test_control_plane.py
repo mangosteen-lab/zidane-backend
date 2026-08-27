@@ -234,7 +234,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "capacity": 1,
                 }
             )
-            second_agent_id = agent_receive(second_ws)["agent_id"]
+            agent_receive(second_ws)
 
         agents = client.get("/api/v1/agents", headers=headers).json()["items"]
         assert agents[0]["agent_id"] == agent_id
@@ -635,53 +635,57 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         ).json()
         assert refreshed["items"][0]["thread"]["reply_count"] == 1
 
-        source = client.post(
-            f"/api/v1/agents/{agent_id}/knowledge-sources",
+        # Knowledge is an account resource now, not a per-agent connector.
+        article = client.post(
+            "/api/v1/knowledge",
             headers=headers,
             json={
-                "name": "Engineering handbook",
-                "kind": "http",
-                "url": "https://kb.example.test/handbook.md",
-                "secret_value": "MODEL_TOKEN",
-                "refresh_minutes": 60,
+                "name": "How To Articles",
+                "description": "A collection of how-to guides.",
+                "tags": ["How-To"],
+                "content": "Everything below is a guide.",
             },
         )
-        assert source.status_code == 201
-        assert source.json()["secret_value"] == "MODEL_TOKEN"
-        source_id = source.json()["source_id"]
-        assert (
-            client.get(
-                f"/api/v1/agents/{second_agent_id}/knowledge-sources",
-                headers=headers,
-            ).json()["items"]
-            == []
-        )
-        syncing = client.post(
-            f"/api/v1/agents/{agent_id}/knowledge-sources/{source_id}/sync",
+        assert article.status_code == 201
+        child = client.post(
+            "/api/v1/knowledge",
             headers=headers,
+            json={
+                "name": "How To Configure NFS Server on CentOS 7",
+                "content": "### Server\n\nInstall nfs-utils.",
+                "parent_id": article.json()["knowledge_id"],
+            },
         )
-        assert syncing.status_code == 202
-        source_state = agent_receive(ws)
-        assert source_state["type"] == "APPLY_KNOWLEDGE_SOURCE"
-        # Named, never carried: the agent reads the value from its environment.
-        assert source_state["secret_value"] == "MODEL_TOKEN"
-        assert "credential" not in source_state
-        ws.send_json(
-            {
-                "type": "KNOWLEDGE_SYNCED",
-                "source_id": source_id,
-                "document_count": 7,
-                "chunk_count": 22,
-            }
+        assert child.json()["parent_id"] == article.json()["knowledge_id"]
+        # An article cannot be filed under its own descendant.
+        assert (
+            client.put(
+                f"/api/v1/knowledge/{article.json()['knowledge_id']}",
+                headers=headers,
+                json={"name": "Loop", "parent_id": child.json()["knowledge_id"]},
+            ).json()["detail"]["error"]["code"]
+            == "knowledge.cycle"
         )
-        for _ in range(20):
-            sources = client.get(
-                f"/api/v1/agents/{agent_id}/knowledge-sources", headers=headers
-            ).json()
-            if sources["items"][0]["status"] == "ready":
-                break
-            time.sleep(0.05)
-        assert sources["items"][0]["document_count"] == 7
+        # Images live with the article and never appear in a listing.
+        assert (
+            client.put(
+                f"/api/v1/knowledge/{child.json()['knowledge_id']}/assets/image.png",
+                headers=headers,
+                json={"name": "image.png", "data": base64.b64encode(b"png").decode()},
+            ).status_code
+            == 200
+        )
+        listed = client.get("/api/v1/knowledge", headers=headers).json()["items"]
+        assert {item["name"] for item in listed} == {
+            "How To Articles",
+            "How To Configure NFS Server on CentOS 7",
+        }
+        assert all(item["content"] == "" for item in listed)
+        fetched = client.get(
+            f"/api/v1/knowledge/{child.json()['knowledge_id']}", headers=headers
+        ).json()
+        assert fetched["assets"] == ["image.png"]
+        assert "Install nfs-utils" in fetched["content"]
 
         exported = client.post(f"/api/v1/agents/{agent_id}/export", headers=headers)
         assert exported.status_code == 202
@@ -1352,6 +1356,7 @@ def test_account_resources_round_trip_through_a_git_repository(
     assert pushed.json() == {
         "skills": 1,
         "config_maps": 1,
+        "knowledge": 0,
         "branch": "skills/from-zidane",
         "base": "main",
         "files": ["config-maps/runtime.json", "skills/deploy-checks.md"],
@@ -1383,6 +1388,7 @@ def test_account_resources_round_trip_through_a_git_repository(
     assert pulled.json()["counts"] == {
         "skills": {"created": 0, "updated": 1},
         "config_maps": {"created": 0, "updated": 1},
+        "knowledge": {"created": 0, "updated": 0},
     }
     assert len(client.get("/api/v1/skills", headers=headers).json()["items"]) == 1
     # The value the repository could not carry is still the one held here.
