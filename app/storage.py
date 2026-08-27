@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet
-from pymongo import ASCENDING, AsyncMongoClient
+from pymongo import ASCENDING, DESCENDING, AsyncMongoClient
 from redis.asyncio import Redis
 
 
@@ -90,6 +90,21 @@ class MongoStore:
         )
         await self.db.messages.create_index(
             [("room_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.messages.create_index(
+            [("thread_id", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.prompt_deliveries.create_index(
+            [("agent_id", ASCENDING), ("status", ASCENDING), ("created", ASCENDING)]
+        )
+        await self.db.threads.create_index(
+            [("agent_id", ASCENDING), ("last_activity", DESCENDING)]
+        )
+        await self.db.threads.create_index(
+            [("parent_message_id", ASCENDING)], unique=True
+        )
+        await self.db.messages.create_index(
+            [("agent_id", ASCENDING), ("thread_id", ASCENDING), ("created", ASCENDING)]
         )
         await self.db.chat_deliveries.create_index(
             [("trace_id", ASCENDING), ("created", ASCENDING)]

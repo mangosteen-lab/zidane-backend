@@ -24,6 +24,8 @@ os.environ["ZIDANE_DATA_DIR"] = TEST_DATA_DIR
 # Keep the heartbeat out of the way: these tests assert on exact frame order, and a
 # PING can otherwise land between any two frames.
 os.environ.setdefault("ZIDANE_HEARTBEAT_INTERVAL_SECONDS", "3600")
+# One live thread per slot, so the retention sweep is reachable without creating ten.
+os.environ.setdefault("ZIDANE_THREADS_PER_SLOT", "1")
 
 
 @pytest.fixture(scope="session", autouse=True)

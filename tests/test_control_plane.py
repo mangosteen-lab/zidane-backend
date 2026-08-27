@@ -42,6 +42,17 @@ def agent_receive(ws):
         ws.send_json({"type": "PONG", "ping_sent_at": message.get("sent_at")})
 
 
+def agent_receive_type(ws, expected: str, limit: int = 8):
+    """Next frame of a given type. Housekeeping can interleave with what a test wants."""
+    seen = []
+    for _ in range(limit):
+        message = agent_receive(ws)
+        if message.get("type") == expected:
+            return message
+        seen.append(message.get("type"))
+    raise AssertionError(f"no {expected} frame; saw {seen}")
+
+
 async def assert_cross_replica_routing() -> None:
     persistence = MongoStore()
     await persistence.start()
@@ -580,23 +591,49 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         assert (
             agent_receive(ws)["conversation_id"] == prompted.json()["conversation_id"]
         )
+        # Direct messages are one flat stream, keyed by the agent itself.
+        assert prompted.json()["thread_id"] is None
+        assert prompted.json()["conversation_id"] == agent_id
+        stream = client.get(
+            f"/api/v1/agents/{agent_id}/messages", headers=headers
+        ).json()
+        assert [item["text"] for item in stream["items"]] == ["say hello", "and again"]
+        assert all(item["thread"] is None for item in stream["items"])
+
+        # A thread hangs off one message, and is its own Pi session.
+        parent = stream["items"][0]
+        opened = client.post(
+            f"/api/v1/messages/{parent['message_id']}/threads", headers=headers
+        )
+        assert opened.status_code == 201
+        assert opened.json()["parent_message_id"] == parent["message_id"]
+        assert opened.json()["title"] == "say hello"
+        # Opening it again is the same thread, not a second one.
         assert (
-            client.get(f"/api/v1/agents/{agent_id}", headers=headers).json()[
-                "chat_conversation_id"
-            ]
-            == prompted.json()["conversation_id"]
+            client.post(
+                f"/api/v1/messages/{parent['message_id']}/threads", headers=headers
+            ).json()["thread_id"]
+            == opened.json()["thread_id"]
         )
 
-        reset = client.post(f"/api/v1/agents/{agent_id}/chat/reset", headers=headers)
-        assert reset.status_code == 200
-        assert reset.json()["conversation_id"] != prompted.json()["conversation_id"]
-        after_reset = client.post(
+        in_thread = client.post(
             f"/api/v1/agents/{agent_id}/prompts",
             headers=headers,
-            json={"text": "fresh start"},
+            json={"text": "in the thread", "thread_id": opened.json()["thread_id"]},
         )
-        assert after_reset.json()["conversation_id"] == reset.json()["conversation_id"]
-        assert agent_receive(ws)["conversation_id"] == reset.json()["conversation_id"]
+        assert in_thread.json()["conversation_id"] == opened.json()["thread_id"]
+        assert agent_receive(ws)["conversation_id"] == opened.json()["thread_id"]
+
+        # A reply stays in the thread; the main stream only gains a reply count.
+        thread_view = client.get(
+            f"/api/v1/threads/{opened.json()['thread_id']}/messages", headers=headers
+        ).json()
+        assert thread_view["parent"]["text"] == "say hello"
+        assert [item["text"] for item in thread_view["items"]] == ["in the thread"]
+        refreshed = client.get(
+            f"/api/v1/agents/{agent_id}/messages", headers=headers
+        ).json()
+        assert refreshed["items"][0]["thread"]["reply_count"] == 1
 
         source = client.post(
             f"/api/v1/agents/{agent_id}/knowledge-sources",
@@ -1425,3 +1462,320 @@ def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
     assert listed.json() == {"default_branch": "master", "branches": ["dev", "master"]}
     # The bug this covers: /projects/:id/branches is not a GitLab endpoint.
     assert "/api/v4/projects/qhu%2Fmstr-dev-skills/branches" not in seen
+
+
+def test_a_room_reports_the_agents_it_is_waiting_on(client) -> None:
+    """A dispatched prompt shows as in progress until the agent answers."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "typing@example.test", "password": "typing-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "typing"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-typing",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        room_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0][
+            "room_id"
+        ]
+
+        listed = client.get(f"/api/v1/rooms/{room_id}/messages", headers=headers)
+        assert listed.json()["working"] == []
+
+        assert (
+            client.post(
+                f"/api/v1/rooms/{room_id}/messages",
+                headers=headers,
+                json={"text": "@worker-typing please look"},
+            ).status_code
+            == 202
+        )
+        prompt = agent_receive(ws)
+        assert prompt["type"] == "PROMPT"
+        # Dispatched and not yet answered: the room is waiting on this agent.
+        assert client.get(f"/api/v1/rooms/{room_id}/messages", headers=headers).json()[
+            "working"
+        ] == [agent_id]
+
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "status": "completed",
+                "final_text": "## Done\nLooked at it.",
+            }
+        )
+        # The status update and the reply are two writes, so wait for the later one.
+        for _ in range(40):
+            body = client.get(
+                f"/api/v1/rooms/{room_id}/messages", headers=headers
+            ).json()
+            if len(body["items"]) > 1:
+                break
+            time.sleep(0.05)
+        assert body["working"] == []
+        # The reply is markdown, and reaches the browser unrendered.
+        assert body["items"][-1]["text"] == "## Done\nLooked at it."
+
+
+def test_threads_queue_when_busy_and_compact_when_there_are_too_many(client) -> None:
+    """Queue on BUSY, compact the oldest thread, revive it, delete it."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "threads@example.test", "password": "threads-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "threads"}
+    ).json()["api_key"]
+
+    def finish(ws, delivery_id, conversation_id, text):
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": delivery_id,
+                "conversation_id": conversation_id,
+                "status": "completed",
+                "final_text": text,
+            }
+        )
+
+    def say(agent_id, text, thread_id=None):
+        body = {"text": text}
+        if thread_id:
+            body["thread_id"] = thread_id
+        return client.post(
+            f"/api/v1/agents/{agent_id}/prompts", headers=headers, json=body
+        ).json()
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-threads",
+                "version": "1.0.0",
+                # One slot, and one live thread per slot, so both bounds are reachable.
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        # Two top-level messages, each of which can carry a thread.
+        first = say(agent_id, "one")
+        assert agent_receive_type(ws, "PROMPT")["conversation_id"] == agent_id
+        finish(ws, first["delivery_id"], agent_id, "done one")
+        second = say(agent_id, "two")
+        assert agent_receive_type(ws, "PROMPT")["conversation_id"] == agent_id
+        finish(ws, second["delivery_id"], agent_id, "done two")
+
+        for _ in range(40):
+            stream = client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+            if len(stream) == 4:
+                break
+            time.sleep(0.05)
+        assert [item["text"] for item in stream] == [
+            "one",
+            "done one",
+            "two",
+            "done two",
+        ]
+
+        alpha = client.post(
+            f"/api/v1/messages/{stream[0]['message_id']}/threads", headers=headers
+        ).json()
+        beta = client.post(
+            f"/api/v1/messages/{stream[2]['message_id']}/threads", headers=headers
+        ).json()
+
+        # A prompt in the first thread occupies the only slot.
+        in_alpha = say(agent_id, "alpha work", alpha["thread_id"])
+        assert agent_receive_type(ws, "PROMPT")["conversation_id"] == alpha["thread_id"]
+
+        # A prompt in the second is refused, and parked rather than lost.
+        in_beta = say(agent_id, "beta work", beta["thread_id"])
+        refused = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "BUSY",
+                "delivery_id": refused["delivery_id"],
+                "conversation_id": refused["conversation_id"],
+                "reason": "capacity",
+            }
+        )
+        for _ in range(40):
+            state = client.get(
+                f"/api/v1/threads/{beta['thread_id']}/messages", headers=headers
+            ).json()
+            if state["pending"] == ["queued"]:
+                break
+            time.sleep(0.05)
+        assert state["pending"] == ["queued"]
+
+        # Freeing the slot re-sends it.
+        finish(ws, in_alpha["delivery_id"], alpha["thread_id"], "alpha done")
+        resent = agent_receive_type(ws, "PROMPT")
+        assert resent["delivery_id"] == in_beta["delivery_id"]
+        assert resent["conversation_id"] == beta["thread_id"]
+
+        # Two live threads against a bound of one: the older idle one is compacted.
+        finish(ws, in_beta["delivery_id"], beta["thread_id"], "beta done")
+        compact = agent_receive_type(ws, "COMPACT_THREAD")
+        assert compact["conversation_id"] == alpha["thread_id"]
+        ws.send_json(
+            {
+                "type": "THREAD_COMPACTED",
+                "conversation_id": alpha["thread_id"],
+                "memory_id": "memory-1",
+                "summary": "Alpha was about one.",
+            }
+        )
+        for _ in range(40):
+            view = client.get(
+                f"/api/v1/threads/{alpha['thread_id']}/messages", headers=headers
+            ).json()
+            if view["thread"]["status"] == "compacted":
+                break
+            time.sleep(0.05)
+        assert view["thread"]["status"] == "compacted"
+        # The transcript survives; only the agent's session was discarded.
+        assert [item["text"] for item in view["items"]] == ["alpha work", "alpha done"]
+        assert view["parent"]["text"] == "one"
+
+        # Reviving replays the agent's own summary ahead of the new prompt.
+        say(agent_id, "carry on", alpha["thread_id"])
+        revived = agent_receive_type(ws, "PROMPT")
+        assert revived["conversation_id"] == alpha["thread_id"]
+        assert "Alpha was about one." in revived["text"]
+        assert revived["text"].endswith("carry on")
+
+        # Deleting takes the replies and asks the agent to drop its session.
+        assert (
+            client.delete(
+                f"/api/v1/threads/{beta['thread_id']}", headers=headers
+            ).status_code
+            == 200
+        )
+        assert (
+            agent_receive_type(ws, "DELETE_THREAD")["conversation_id"]
+            == beta["thread_id"]
+        )
+        assert (
+            client.get(
+                f"/api/v1/threads/{beta['thread_id']}/messages", headers=headers
+            ).status_code
+            == 404
+        )
+        # The message it hung off is untouched.
+        remaining = client.get(
+            f"/api/v1/agents/{agent_id}/messages", headers=headers
+        ).json()["items"]
+        assert [item["text"] for item in remaining][:3] == ["one", "done one", "two"]
+
+
+def test_a_thread_on_an_agent_message_replies_to_that_agent(client) -> None:
+    """No mention needed: replying in an agent's thread is replying to that agent."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "reply@example.test", "password": "reply-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "reply"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-reply",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        room_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0][
+            "room_id"
+        ]
+        client.post(
+            f"/api/v1/rooms/{room_id}/messages",
+            headers=headers,
+            json={"text": "@worker-reply take a look"},
+        )
+        prompt = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": room_id,
+                "status": "completed",
+                "final_text": "Looked.",
+            }
+        )
+        for _ in range(40):
+            items = client.get(
+                f"/api/v1/rooms/{room_id}/messages", headers=headers
+            ).json()["items"]
+            if len(items) > 1:
+                break
+            time.sleep(0.05)
+        reply = items[-1]
+        assert reply["author_type"] == "agent"
+
+        thread = client.post(
+            f"/api/v1/messages/{reply['message_id']}/threads", headers=headers
+        ).json()
+        # No mention in the text at all.
+        assert (
+            client.post(
+                f"/api/v1/threads/{thread['thread_id']}/messages",
+                headers=headers,
+                json={"text": "why?"},
+            ).status_code
+            == 202
+        )
+        followup = agent_receive_type(ws, "PROMPT")
+        assert followup["conversation_id"] == thread["thread_id"]
+        assert followup["text"] == "why?"
+
+        # While it is running, the agent itself reports that it is working.
+        listed = client.get("/api/v1/agents", headers=headers).json()["items"][0]
+        assert listed["working"] is True
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": followup["delivery_id"],
+                "conversation_id": thread["thread_id"],
+                "status": "completed",
+                "final_text": "Because.",
+            }
+        )
+        for _ in range(40):
+            listed = client.get("/api/v1/agents", headers=headers).json()["items"][0]
+            if not listed["working"]:
+                break
+            time.sleep(0.05)
+        assert listed["working"] is False

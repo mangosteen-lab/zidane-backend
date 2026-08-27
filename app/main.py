@@ -455,8 +455,13 @@ class AgentUpdate(BaseModel):
 
 class Prompt(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
-    conversation_id: str | None = None
+    # A thread's id is the conversation id the agent keys its session on.
+    thread_id: str | None = None
     profile_id: str | None = None
+
+
+class ThreadWrite(BaseModel):
+    title: str = Field(default="", max_length=200)
 
 
 class AccountScope(BaseModel):
@@ -606,6 +611,17 @@ class SkillPullRequest(BaseModel):
 
 
 SAFE_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,119}")
+
+
+def threads_per_slot() -> int:
+    """Live threads an agent may hold per concurrent slot before the oldest compacts."""
+    return max(1, int(os.getenv("ZIDANE_THREADS_PER_SLOT", "10")))
+
+
+# How much of a compacted thread's tail is replayed when it is revived.
+REVIVE_MESSAGES = 20
+# How long a delivery may sit unfinished before it stops counting as in progress.
+WORKING_TTL_SECONDS = 900
 SAFE_PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}")
 MAX_SECRET_BYTES = 1_000_000
 
@@ -865,6 +881,17 @@ async def agent_payload(row: dict[str, Any]) -> dict[str, Any]:
     data["online"] = data["agent_id"] in plane.connections or bool(
         await store.redis.exists(plane.presence_key(data["agent_id"]))
     )
+    cutoff = now() - WORKING_TTL_SECONDS
+    working = [
+        item
+        for collection in ("prompt_deliveries", "chat_deliveries")
+        for item in await store.find_many(
+            collection, {"agent_id": data["agent_id"], "status": "sent"}, limit=50
+        )
+        # A delivery is also what is left behind by a disconnect, so bound it.
+        if item["created"] > cutoff
+    ]
+    data["working"] = data["online"] and bool(working)
     return data
 
 
@@ -1161,6 +1188,334 @@ async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
     return {"deleted": True}
 
 
+def thread_payload(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "thread_id": row["id"],
+        "agent_id": row.get("agent_id"),
+        "room_id": row.get("room_id"),
+        "parent_message_id": row["parent_message_id"],
+        "title": row.get("title") or "Untitled thread",
+        "status": row.get("status", "live"),
+        "last_activity": row.get("last_activity", row["created"]),
+        "created": row["created"],
+    }
+
+
+async def owned_thread(thread_id: str, p: Principal) -> dict[str, Any]:
+    row = await store.find_one("threads", {"id": thread_id})
+    if not row:
+        fail(404, "thread.not_found", "thread not found")
+    owner(row["user_id"], p)
+    return row
+
+
+async def message_payloads(
+    scope: dict[str, Any], thread_id: str | None
+) -> list[dict[str, Any]]:
+    """One stream of messages, each carrying the size of the thread hanging off it."""
+    query = {**scope, "thread_id": thread_id}
+    rows = await store.find_many("messages", query, sort=[("created", 1)])
+    threads = {
+        row["parent_message_id"]: row
+        for row in await store.find_many("threads", scope)
+        if row.get("parent_message_id")
+    }
+    return [
+        {
+            "message_id": row["id"],
+            "author_type": row["author_type"],
+            "author_id": row["author_id"],
+            "text": row["text"],
+            "created": row["created"],
+            "thread": thread_payload(threads[row["id"]])
+            | {"reply_count": threads[row["id"]].get("reply_count", 0)}
+            if row["id"] in threads
+            else None,
+        }
+        for row in rows
+    ]
+
+
+async def owned_message(message_id: str, p: Principal) -> dict[str, Any]:
+    row = await store.find_one("messages", {"id": message_id})
+    if not row:
+        fail(404, "message.not_found", "message not found")
+    scope = (
+        await store.find_one("rooms", {"id": row["room_id"]})
+        if row.get("room_id")
+        else await store.find_one("agents", {"id": row.get("agent_id", "")})
+    )
+    if not scope:
+        fail(404, "message.not_found", "message not found")
+    owner(scope["user_id"], p)
+    return row
+
+
+@app.post("/api/v1/messages/{message_id}/threads", status_code=201)
+async def open_thread(message_id: str, p: Principal = Depends(principal)):
+    """Start a thread on a message, or return the one already hanging off it."""
+    message = await owned_message(message_id, p)
+    if message.get("thread_id"):
+        fail(409, "thread.nested", "a thread reply cannot start a thread of its own")
+    existing = await store.find_one("threads", {"parent_message_id": message_id})
+    if existing:
+        return thread_payload(existing)
+    timestamp = now()
+    row = {
+        "id": ident(),
+        "user_id": p.user_id,
+        "agent_id": message.get("agent_id"),
+        "room_id": message.get("room_id"),
+        "parent_message_id": message_id,
+        # The message it hangs off names it, the way Slack shows the parent.
+        "title": message["text"].strip().splitlines()[0][:80] or "Thread",
+        "status": "live",
+        "reply_count": 0,
+        "created": timestamp,
+        "last_activity": timestamp,
+    }
+    await store.insert("threads", row)
+    return thread_payload(row)
+
+
+@app.get("/api/v1/agents/{agent_id}/messages")
+async def agent_messages(agent_id: str, p: Principal = Depends(principal)):
+    """The direct-message stream: top-level messages only; threads hang off them."""
+    await owned_agent(agent_id, p)
+    pending = await store.find_many(
+        "prompt_deliveries", {"agent_id": agent_id, "thread_id": None}, limit=20
+    )
+    return {
+        "items": await message_payloads({"agent_id": agent_id}, None),
+        "pending": sorted({item["status"] for item in pending}),
+    }
+
+
+@app.delete("/api/v1/threads/{thread_id}")
+async def delete_thread(thread_id: str, p: Principal = Depends(principal)):
+    """Forget a thread here, and ask the agent to drop its session and workspace."""
+    row = await owned_thread(thread_id, p)
+    if row.get("agent_id"):
+        await plane.send(row["agent_id"], "DELETE_THREAD", conversation_id=thread_id)
+    await store.delete_many("messages", {"thread_id": thread_id})
+    await store.delete_many("prompt_deliveries", {"thread_id": thread_id})
+    await store.delete("threads", thread_id)
+    return {"deleted": True}
+
+
+@app.post("/api/v1/threads/{thread_id}/messages", status_code=202)
+async def post_thread_message(
+    thread_id: str, body: RoomMessage, p: Principal = Depends(principal)
+):
+    """Reply in a thread. A room thread dispatches by mention; a direct one to its agent."""
+    row = await owned_thread(thread_id, p)
+    timestamp = now()
+    await store.insert(
+        "messages",
+        {
+            "id": ident(),
+            "room_id": row.get("room_id"),
+            "agent_id": row.get("agent_id"),
+            "thread_id": thread_id,
+            "author_type": "user",
+            "author_id": p.user_id,
+            "text": body.text,
+            "created": timestamp,
+        },
+    )
+    await store.update(
+        "threads",
+        thread_id,
+        {
+            "last_activity": timestamp,
+            "reply_count": int(row.get("reply_count", 0)) + 1,
+        },
+    )
+    if row.get("room_id"):
+        room = await store.find_one("rooms", {"id": row["room_id"]})
+        agents = await store.find_many("agents", {"user_id": p.user_id})
+        targets = mentioned_agents(body.text, agents)
+        if not targets:
+            # Replying to an agent in its own thread means replying to that agent,
+            # the same way it does in any messaging app.
+            parent = await store.find_one("messages", {"id": row["parent_message_id"]})
+            if parent and parent["author_type"] == "agent":
+                targets = [
+                    agent for agent in agents if agent["id"] == parent["author_id"]
+                ]
+        sent = await dispatch_group_message(
+            room,
+            body.text,
+            ident(),
+            targets,
+            hop=0,
+            visited=[],
+            source_agent_id=None,
+            thread_id=thread_id,
+        )
+        return {"accepted": True, "dispatched": sent}
+
+    agent = await store.find_one("agents", {"id": row["agent_id"]})
+    if not agent:
+        fail(404, "agent.not_found", "agent not found")
+    delivery_id = ident()
+    await store.insert(
+        "prompt_deliveries",
+        {
+            "id": delivery_id,
+            "user_id": p.user_id,
+            "agent_id": agent["id"],
+            "thread_id": thread_id,
+            "text": body.text,
+            "profile_id": "",
+            "status": "sent",
+            "created": timestamp,
+        },
+    )
+    if not await send_thread_prompt(agent, row, thread_id, delivery_id, body.text, ""):
+        await store.delete("prompt_deliveries", delivery_id)
+        fail(409, "agent.offline", "agent is not connected")
+    return {"accepted": True, "delivery_id": delivery_id}
+
+
+@app.get("/api/v1/threads/{thread_id}/messages")
+async def thread_messages(thread_id: str, p: Principal = Depends(principal)):
+    """A thread's replies, with the message it hangs off."""
+    row = await owned_thread(thread_id, p)
+    parent = await store.find_one("messages", {"id": row["parent_message_id"]})
+    pending = await store.find_many(
+        "prompt_deliveries", {"thread_id": thread_id}, limit=20
+    )
+    scope = (
+        {"room_id": row["room_id"]}
+        if row.get("room_id")
+        else {"agent_id": row.get("agent_id")}
+    )
+    return {
+        "thread": thread_payload(row),
+        "parent": {
+            "message_id": parent["id"],
+            "author_type": parent["author_type"],
+            "author_id": parent["author_id"],
+            "text": parent["text"],
+            "created": parent["created"],
+            "thread": None,
+        }
+        if parent
+        else None,
+        "pending": sorted({item["status"] for item in pending}),
+        "items": await message_payloads(scope, thread_id),
+    }
+
+
+async def send_thread_prompt(
+    agent: dict[str, Any],
+    thread: dict[str, Any] | None,
+    conversation_id: str,
+    delivery_id: str,
+    text: str,
+    profile_id: str,
+) -> bool:
+    """Dispatch one prompt, replaying context if its thread was compacted."""
+    prefix = ""
+    if thread and thread.get("status") == "compacted":
+        recent = await store.find_many(
+            "messages",
+            {"thread_id": thread["id"]},
+            sort=[("created", -1)],
+            limit=REVIVE_MESSAGES,
+        )
+        lines = [
+            f"{'You' if m['author_type'] == 'user' else 'Assistant'}: {m['text']}"
+            for m in reversed(recent)
+        ]
+        # The session was deleted, so the model is given back its own summary plus the
+        # tail of the transcript rather than nothing at all.
+        prefix = (
+            "This thread was archived and its session discarded. Here is your own "
+            f"summary of it:\n\n{thread.get('summary', '')}\n\nAnd the most recent "
+            "messages:\n\n" + "\n".join(lines) + "\n\n---\n\n"
+        )
+    return await plane.send(
+        agent["id"],
+        "PROMPT",
+        delivery_id=delivery_id,
+        conversation_id=conversation_id,
+        text=prefix + text,
+        profile_id=profile_id,
+    )
+
+
+async def drain_prompt_queue(agent_id: str) -> None:
+    """Send the oldest queued prompt whose thread is not already running."""
+    queued = await store.find_many(
+        "prompt_deliveries",
+        {"agent_id": agent_id, "status": "queued"},
+        sort=[("created", 1)],
+        limit=20,
+    )
+    if not queued:
+        return
+    running = {
+        row["thread_id"]
+        for row in await store.find_many(
+            "prompt_deliveries", {"agent_id": agent_id, "status": "sent"}, limit=100
+        )
+    }
+    agent = await store.find_one("agents", {"id": agent_id})
+    if not agent:
+        return
+    for row in queued:
+        if row["thread_id"] in running:
+            continue
+        # A null thread is the agent's own direct-message stream.
+        thread = (
+            await store.find_one("threads", {"id": row["thread_id"]})
+            if row.get("thread_id")
+            else None
+        )
+        if row.get("thread_id") and not thread:
+            await store.delete("prompt_deliveries", row["id"])
+            continue
+        conversation_id = thread["id"] if thread else agent_id
+        if await send_thread_prompt(
+            agent,
+            thread,
+            conversation_id,
+            row["id"],
+            row["text"],
+            row.get("profile_id", ""),
+        ):
+            await store.update("prompt_deliveries", row["id"], {"status": "sent"})
+        return
+
+
+async def sweep_threads(agent: dict[str, Any]) -> None:
+    """Ask the agent to compact its oldest thread once it holds too many.
+
+    The bound is `capacity * 10`: enough that an agent working several threads at once
+    keeps a deep backlog, small enough that session history and workspaces do not grow
+    without limit.
+    """
+    limit = max(1, int(agent.get("capacity", 1))) * threads_per_slot()
+    live = await store.find_many(
+        "threads",
+        {"agent_id": agent["id"], "status": "live"},
+        sort=[("last_activity", 1)],
+    )
+    # A thread with work in flight is not a candidate: compacting it would discard the
+    # session out from under a running prompt.
+    busy = {
+        row["thread_id"]
+        for row in await store.find_many(
+            "prompt_deliveries", {"agent_id": agent["id"]}, limit=200
+        )
+    }
+    eligible = [thread for thread in live if thread["id"] not in busy]
+    for thread in eligible[: max(0, len(live) - limit)]:
+        await plane.send(agent["id"], "COMPACT_THREAD", conversation_id=thread["id"])
+
+
 @app.post("/api/v1/agents/{agent_id}/prompts", status_code=202)
 async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal)):
     row = await store.find_one("agents", {"id": agent_id})
@@ -1168,25 +1523,59 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
     delivery_id = ident()
-    # Direct chat is one continuing conversation per agent: the agent derives its Pi
-    # workspace and session from this id, so a per-prompt id would restart the session
-    # on every message. Group chat passes the room id for the same reason.
-    conversation_id = body.conversation_id or row.get("chat_conversation_id") or ""
-    if not conversation_id:
-        conversation_id = ident()
-        await store.update(
-            "agents", agent_id, {"chat_conversation_id": conversation_id}
-        )
+    # A thread's id is the conversation id: the agent derives its Pi workspace and
+    # session from it, so one thread is one continuing session. Group chat passes the
+    # room id for the same reason.
+    thread = None
+    if body.thread_id:
+        thread = await store.find_one("threads", {"id": body.thread_id})
+        if not thread or thread.get("agent_id") != agent_id:
+            fail(404, "thread.not_found", "thread not found")
+    conversation_id = thread["id"] if thread else agent_id
     profile_id = await prompt_profile_id(row, body.profile_id)
-    if not await plane.send(
-        agent_id,
-        "PROMPT",
-        delivery_id=delivery_id,
-        conversation_id=conversation_id,
-        text=body.text,
-        profile_id=profile_id,
+    await store.insert(
+        "prompt_deliveries",
+        {
+            "id": delivery_id,
+            "user_id": p.user_id,
+            "agent_id": agent_id,
+            "thread_id": thread["id"] if thread else None,
+            "text": body.text,
+            "profile_id": profile_id,
+            "status": "sent",
+            "created": now(),
+        },
+    )
+    if not await send_thread_prompt(
+        row, thread, conversation_id, delivery_id, body.text, profile_id
     ):
+        await store.delete("prompt_deliveries", delivery_id)
         fail(409, "agent.offline", "agent is not connected")
+    timestamp = now()
+    # `messages` is the durable record for both rooms and threads; `agent_events` keeps
+    # the live token stream, and expires.
+    await store.insert(
+        "messages",
+        {
+            "id": ident(),
+            "agent_id": agent_id,
+            "room_id": None,
+            "thread_id": thread["id"] if thread else None,
+            "author_type": "user",
+            "author_id": p.user_id,
+            "text": body.text,
+            "created": timestamp,
+        },
+    )
+    if thread:
+        await store.update(
+            "threads",
+            thread["id"],
+            {
+                "last_activity": timestamp,
+                "reply_count": int(thread.get("reply_count", 0)) + 1,
+            },
+        )
     await store.insert(
         "agent_events",
         {
@@ -1198,24 +1587,16 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
                 "conversation_id": conversation_id,
                 "text": body.text,
             },
-            "created": now(),
+            "created": timestamp,
             "expires_at": retention_expiry(),
         },
     )
     return {
         "accepted": True,
         "delivery_id": delivery_id,
+        "thread_id": thread["id"] if thread else None,
         "conversation_id": conversation_id,
     }
-
-
-@app.post("/api/v1/agents/{agent_id}/chat/reset")
-async def reset_agent_chat(agent_id: str, p: Principal = Depends(principal)):
-    """Start a fresh direct-chat conversation, and with it a fresh Pi session."""
-    await owned_agent(agent_id, p)
-    conversation_id = ident()
-    await store.update("agents", agent_id, {"chat_conversation_id": conversation_id})
-    return {"conversation_id": conversation_id}
 
 
 @app.post("/api/v1/agents/{agent_id}/prompts/{delivery_id}/cancel")
@@ -2130,20 +2511,37 @@ async def room_messages(room_id: str, p: Principal = Depends(principal)):
         fail(404, "room.not_found", "room not found")
     owner(room["user_id"], p)
     return {
-        "items": [
-            {
-                "message_id": r["id"],
-                "author_type": r["author_type"],
-                "author_id": r["author_id"],
-                "text": r["text"],
-                "trace_id": r["trace_id"],
-                "created": r["created"],
-            }
-            for r in await store.find_many(
-                "messages", {"room_id": room_id}, sort=[("created", 1)]
-            )
-        ]
+        "items": await message_payloads({"room_id": room_id}, None),
+        "working": await working_agents(room),
     }
+
+
+async def working_agents(room: dict[str, Any]) -> list[str]:
+    """Agents this room is currently waiting on.
+
+    A delivery sits at `sent` until `PROMPT_DONE` arrives, so it is also what is left
+    behind if the agent disconnects mid-prompt. Both bounds below exist for that: the
+    agent has to still be connected, and the delivery has to be recent enough to
+    plausibly still be running.
+    """
+    deliveries = await store.find_many(
+        "chat_deliveries", {"room_id": room["id"], "status": "sent"}, limit=100
+    )
+    if not deliveries:
+        return []
+    cutoff = now() - WORKING_TTL_SECONDS
+    online = {
+        agent["id"]
+        for agent in await store.find_many("agents", {"user_id": room["user_id"]})
+        if agent.get("status") == "ONLINE"
+    }
+    return sorted(
+        {
+            delivery["agent_id"]
+            for delivery in deliveries
+            if delivery["created"] > cutoff and delivery["agent_id"] in online
+        }
+    )
 
 
 def mentioned_agents(
@@ -2177,6 +2575,7 @@ async def dispatch_group_message(
     hop: int,
     visited: list[str],
     source_agent_id: str | None,
+    thread_id: str | None = None,
 ) -> list[str]:
     if hop > 4:
         return []
@@ -2191,6 +2590,7 @@ async def dispatch_group_message(
             {
                 "id": delivery_id,
                 "room_id": room["id"],
+                "thread_id": thread_id,
                 "user_id": room["user_id"],
                 "trace_id": trace_id,
                 "agent_id": agent["id"],
@@ -2205,7 +2605,8 @@ async def dispatch_group_message(
             agent["id"],
             "PROMPT",
             delivery_id=delivery_id,
-            conversation_id=room["id"],
+            # A thread is its own session; the room's own stream uses the room id.
+            conversation_id=thread_id or room["id"],
             text=text,
             mentions=[target["name"] for target in targets],
             trace_id=trace_id,
@@ -2241,6 +2642,8 @@ async def post_room_message(
         {
             "id": ident(),
             "room_id": room_id,
+            "agent_id": None,
+            "thread_id": None,
             "author_type": "user",
             "author_id": p.user_id,
             "text": body.text,
@@ -2943,6 +3346,9 @@ async def agent_socket(ws: WebSocket):
                 "STATE_REJECTED",
                 "RESOURCE_APPLIED",
                 "RESOURCE_REJECTED",
+                "THREAD_COMPACTED",
+                "THREAD_COMPACT_FAILED",
+                "THREAD_DELETED",
                 "AGENT_INFO_APPLIED",
                 "AGENT_INFO_REJECTED",
                 "KNOWLEDGE_SYNCED",
@@ -2958,7 +3364,56 @@ async def agent_socket(ws: WebSocket):
                         "expires_at": retention_expiry(),
                     },
                 )
+                if kind == "BUSY":
+                    # Not a failure: the agent is full, or that thread is mid-run.
+                    await store.update(
+                        "prompt_deliveries",
+                        message.get("delivery_id", ""),
+                        {"status": "queued"},
+                    )
                 if kind == "PROMPT_DONE":
+                    await store.delete(
+                        "prompt_deliveries", message.get("delivery_id", "")
+                    )
+                    # A direct-chat reply is recorded on its thread; a room reply is
+                    # handled by the chat_deliveries branch below.
+                    # A direct reply lands on the agent's stream, or on the thread it
+                    # was asked in. A room reply is handled by chat_deliveries below.
+                    conversation = str(message.get("conversation_id", ""))
+                    thread = await store.find_one("threads", {"id": conversation})
+                    final = str(message.get("final_text", ""))[:100_000]
+                    direct = conversation == agent_id or (
+                        thread and thread.get("agent_id") == agent_id
+                    )
+                    if direct and final:
+                        timestamp = now()
+                        await store.insert(
+                            "messages",
+                            {
+                                "id": ident(),
+                                "agent_id": agent_id,
+                                "room_id": None,
+                                "thread_id": thread["id"] if thread else None,
+                                "author_type": "agent",
+                                "author_id": agent_id,
+                                "text": final,
+                                "created": timestamp,
+                            },
+                        )
+                        if thread:
+                            await store.update(
+                                "threads",
+                                thread["id"],
+                                {
+                                    "last_activity": timestamp,
+                                    "reply_count": int(thread.get("reply_count", 0))
+                                    + 1,
+                                },
+                            )
+                    await drain_prompt_queue(agent_id)
+                    current_agent = await store.find_one("agents", {"id": agent_id})
+                    if current_agent:
+                        await sweep_threads(current_agent)
                     delivery = await store.find_one(
                         "chat_deliveries",
                         {"id": message.get("delivery_id", "")},
@@ -2973,12 +3428,31 @@ async def agent_socket(ws: WebSocket):
                         room = await store.find_one(
                             "rooms", {"id": delivery["room_id"]}
                         )
+                        if delivery.get("thread_id"):
+                            thread_row = await store.find_one(
+                                "threads", {"id": delivery["thread_id"]}
+                            )
+                            if thread_row:
+                                await store.update(
+                                    "threads",
+                                    thread_row["id"],
+                                    {
+                                        "last_activity": now(),
+                                        "reply_count": int(
+                                            thread_row.get("reply_count", 0)
+                                        )
+                                        + 1,
+                                    },
+                                )
                         if room and final_text and message.get("status") == "completed":
                             await store.insert(
                                 "messages",
                                 {
                                     "id": ident(),
                                     "room_id": room["id"],
+                                    "agent_id": None,
+                                    # A reply lands in the thread it was asked in.
+                                    "thread_id": delivery.get("thread_id"),
                                     "author_type": "agent",
                                     "author_id": agent_id,
                                     "text": final_text,
@@ -3008,6 +3482,20 @@ async def agent_socket(ws: WebSocket):
                     await store.update(
                         "agents", agent_id, {"applied": message.get("revision", "")}
                     )
+                if kind == "THREAD_COMPACTED":
+                    thread_row = await store.find_one(
+                        "threads", {"id": message.get("conversation_id", "")}
+                    )
+                    if thread_row and thread_row["agent_id"] == agent_id:
+                        await store.update(
+                            "threads",
+                            thread_row["id"],
+                            {
+                                "status": "compacted",
+                                "summary": str(message.get("summary", ""))[:20_000],
+                                "summary_memory_id": message.get("memory_id", ""),
+                            },
+                        )
                 if kind == "AGENT_INFO_APPLIED":
                     await store.update(
                         "agents",
