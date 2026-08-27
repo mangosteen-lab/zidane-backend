@@ -70,8 +70,8 @@ class MongoStore:
         await self.db.config_maps.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
-        await self.db.secrets.create_index(
-            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        await self.db.skill_repositories.create_index(
+            [("user_id", ASCENDING)], unique=True
         )
         await self.db.llm_auth_flows.create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0

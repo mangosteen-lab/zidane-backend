@@ -2,7 +2,6 @@ from app.main import (
     mentioned_agents,
     password_hash,
     password_matches,
-    secret_entries,
     visible_to_agent,
 )
 
@@ -40,11 +39,3 @@ def test_account_visibility_defaults_to_every_agent() -> None:
     assert not visible_to_agent(
         {"visibility": "none", "agent_ids": ["agent-1"]}, "agent-1"
     )
-
-
-def test_a_pre_map_secret_reads_as_a_single_value_entry() -> None:
-    assert secret_entries({"ciphertext": "abc"}) == {"value": "abc"}
-    assert secret_entries({"entries": {"api_key": "abc"}, "ciphertext": "old"}) == {
-        "api_key": "abc"
-    }
-    assert secret_entries({}) == {}

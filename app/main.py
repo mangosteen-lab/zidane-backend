@@ -36,10 +36,10 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app import account_archive
+from app import skill_repository
 from app.storage import MongoStore
 
 password_hasher = PasswordHasher()
@@ -467,21 +467,25 @@ class AccountScope(BaseModel):
 
 
 class Mapping(AccountScope):
-    name: str
-    values: dict[str, str] = Field(default_factory=dict)
+    """A config map: ordinary values inline, secret values by name only.
+
+    `name` is the record's file name on an agent, so it has to be a safe key. A
+    secret value is never stored here — the agent resolves each declared name from
+    its own environment, seeded from `config-maps/.env`.
+    """
+
+    name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,119}$")
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    normal_values: dict[str, str] = Field(default_factory=dict)
+    # Name -> value. A null keeps whatever is already stored for that name, so the
+    # browser can edit a map without re-entering credentials it never receives back.
+    secret_values: dict[str, str | None] = Field(default_factory=dict, max_length=500)
 
 
 class SkillWrite(AccountScope):
     name: str = Field(min_length=1, max_length=120)
     content: str = Field(min_length=1, max_length=1_000_000)
-
-
-class SecretWrite(AccountScope):
-    name: str
-    # A null value keeps the ciphertext already stored under that key; an omitted
-    # key is still dropped, so a write can rename or re-scope without re-entering
-    # credentials the browser is never allowed to read back.
-    values: dict[str, str | None] = Field(min_length=1)
 
 
 class AgentSkillWrite(BaseModel):
@@ -490,13 +494,18 @@ class AgentSkillWrite(BaseModel):
 
 
 class AgentConfigWrite(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    values: dict[str, str] = Field(default_factory=dict)
+    """`name` is the record's file name on the agent, so it has to be a safe key.
 
+    `secret_entries` carries values through to the agent's `config-maps/.env` once;
+    a null keeps whatever is already there. Nothing is stored on this side.
+    """
 
-class AgentSecretWrite(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    values: dict[str, str | None] = Field(min_length=1)
+    name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,119}$")
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    normal_values: dict[str, str] = Field(default_factory=dict)
+    secret_values: list[str] = Field(default_factory=list, max_length=500)
+    secret_entries: dict[str, str | None] = Field(default_factory=dict, max_length=500)
 
 
 class AgentImportSelection(BaseModel):
@@ -506,15 +515,14 @@ class AgentImportSelection(BaseModel):
 class LLMProfileWrite(BaseModel):
     """Relayed verbatim to the agent, which owns and validates the real record.
 
-    The credential is named, never carried: `secret_name` refers to one of the
-    agent's own secrets, so no key crosses the control plane on a profile write.
+    The credential is named, never carried: `secret_value` is the name of a value a
+    config map declares, which the agent reads from its own environment.
     """
 
     name: str = Field(min_length=1, max_length=120)
     provider: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
     model: str = Field(min_length=1, max_length=240)
-    secret_name: str | None = Field(default=None, max_length=120)
-    secret_key: str | None = Field(default=None, max_length=120)
+    secret_value: str | None = Field(default=None, max_length=120)
     set_default: bool = False
     base_url: str | None = Field(default=None, max_length=2_000)
     api: (
@@ -535,8 +543,8 @@ class LLMProfileWrite(BaseModel):
 class LLMAuthStart(BaseModel):
     provider: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,79}$")
     auth_method: Literal["api_key", "oauth"]
-    secret_id: str | None = None
-    secret_key: str | None = Field(default=None, max_length=120)
+    # The name of a config-map secret value, resolved by the agent.
+    secret_value: str | None = Field(default=None, max_length=120)
 
 
 class LLMAuthInput(BaseModel):
@@ -548,8 +556,7 @@ class KnowledgeSourceWrite(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     kind: Literal["github", "notion", "confluence", "http"]
     url: str = Field(min_length=1, max_length=2_000)
-    secret_id: str | None = None
-    secret_key: str | None = Field(default=None, max_length=120)
+    secret_value: str | None = Field(default=None, max_length=120)
     refresh_minutes: int = Field(default=60, ge=5, le=10_080)
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -571,7 +578,6 @@ class RoomMessage(BaseModel):
 
 class SyncRequest(BaseModel):
     config_map_ids: list[str] = Field(default_factory=list)
-    secret_ids: list[str] = Field(default_factory=list)
 
 
 class ResourceWrite(BaseModel):
@@ -583,111 +589,27 @@ class ImportRequest(BaseModel):
     mode: str = "validate"
 
 
-class AccountExportRequest(BaseModel):
-    # Only needed when the export carries secrets, but harmless to always supply.
-    passphrase: str = Field(default="", max_length=1_000)
-    kinds: list[Literal["skills", "config_maps", "secrets"]] = Field(
-        default_factory=lambda: list(account_archive.KINDS), max_length=3
-    )
+class SkillRepositoryWrite(BaseModel):
+    url: str = Field(min_length=1, max_length=2_000)
+    provider: Literal["github", "gitlab"] | None = None
+    # Null keeps the token already stored, the same way a secret entry does.
+    token: str | None = Field(default=None, max_length=2_000)
+    default_branch: str | None = Field(default=None, max_length=200)
 
 
-class AccountImportRequest(BaseModel):
-    archive_base64: str = Field(min_length=1, max_length=140_000_000)
-    passphrase: str = Field(default="", max_length=1_000)
-    # `inspect` reports the plan and changes nothing; `apply` commits it. An import
-    # only ever adds or overwrites — an account resource missing from the archive is
-    # left exactly where it is.
-    mode: Literal["inspect", "apply"] = "inspect"
-    # Keyed "{kind}:{name}", e.g. "secrets:MODEL_TOKEN". A conflict with no entry here
-    # is skipped, so a caller that ignores the plan can never clobber anything.
-    resolutions: dict[str, Literal["skip", "overwrite"]] = Field(
-        default_factory=dict, max_length=5_000
-    )
+class SkillPushRequest(BaseModel):
+    branch: str = Field(min_length=1, max_length=200)
+    base: str | None = Field(default=None, max_length=200)
+    message: str = Field(default="Export Zidane account skills", max_length=1_000)
 
 
-SAFE_SECRET_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,119}")
+class SkillPullRequest(BaseModel):
+    branch: str = Field(min_length=1, max_length=200)
+
+
+SAFE_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,119}")
 SAFE_PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}")
 MAX_SECRET_BYTES = 1_000_000
-
-
-def secret_entries(row: dict[str, Any]) -> dict[str, str]:
-    """Ciphertext per key. A secret written before key/value maps reads as `value`."""
-    entries = row.get("entries")
-    if isinstance(entries, dict) and entries:
-        return entries
-    return {"value": row["ciphertext"]} if row.get("ciphertext") else {}
-
-
-def secret_payload(row: dict[str, Any]) -> dict[str, Any]:
-    entries = secret_entries(row)
-    return {
-        "secret_id": row["id"],
-        "name": row["name"],
-        "keys": sorted(entries),
-        "entry_count": len(entries),
-        "visibility": row.get("visibility", "all"),
-        "agent_ids": row.get("agent_ids", []),
-        "updated_at": row["updated"],
-    }
-
-
-def merge_entries(
-    values: dict[str, str | None], stored: dict[str, str] | None = None
-) -> dict[str, str]:
-    """Ciphertext per key. A null value reuses the ciphertext already stored."""
-    stored = stored or {}
-    if not values:
-        fail(400, "secret.empty", "a secret needs at least one key")
-    if len(values) > 500:
-        fail(400, "secret.too_many_keys", "a secret cannot hold more than 500 keys")
-    entries = {}
-    for key, value in values.items():
-        if not SAFE_SECRET_KEY.fullmatch(key):
-            fail(400, "secret.invalid_key", f"unsafe secret key: {key}")
-        if value is None:
-            if key not in stored:
-                fail(
-                    400,
-                    "secret.unknown_key",
-                    f"there is no stored value to keep for {key}",
-                )
-            entries[key] = stored[key]
-            continue
-        if not value or len(value.encode()) > MAX_SECRET_BYTES:
-            fail(
-                400,
-                "secret.invalid_value",
-                f"the value for {key} must contain 1 to {MAX_SECRET_BYTES} bytes",
-            )
-        entries[key] = store.crypto.encrypt(value.encode()).decode()
-    return entries
-
-
-def decrypt_entries(row: dict[str, Any]) -> dict[str, str]:
-    return {
-        key: store.crypto.decrypt(ciphertext.encode()).decode()
-        for key, ciphertext in secret_entries(row).items()
-    }
-
-
-def secret_credential(row: dict[str, Any], key: str | None, code: str) -> str:
-    """Decrypt one entry; a single-key secret does not have to name its key."""
-    entries = secret_entries(row)
-    if not key:
-        if len(entries) != 1:
-            fail(
-                400,
-                f"{code}.secret_key_required",
-                f"secret {row['name']} holds several keys; choose the one to use",
-            )
-        key = next(iter(entries))
-    if key not in entries:
-        fail(
-            409,
-            f"{code}.secret_key_missing",
-            f"secret {row['name']} has no key named {key}",
-        )
-    return store.crypto.decrypt(entries[key].encode()).decode()
 
 
 def account_skill_payload(
@@ -1113,8 +1035,7 @@ def knowledge_source_payload(row: dict[str, Any]) -> dict[str, Any]:
         "name": row["name"],
         "kind": row["kind"],
         "url": row["url"],
-        "credential_configured": bool(row.get("secret_id")),
-        "credential_key": row.get("secret_key"),
+        "secret_value": row.get("secret_value"),
         "refresh_minutes": row["refresh_minutes"],
         "config": row.get("config", {}),
         "agent_id": row.get("agent_id"),
@@ -1145,13 +1066,9 @@ async def validate_knowledge_source(
         "api.github.com",
     }:
         fail(400, "knowledge.invalid_github_url", "GitHub sources must use github.com")
-    if body.secret_id:
-        secret = await shared_account_row(
-            "secrets", body.secret_id, user_id, agent_id, "secret", "secret"
-        )
-        secret_credential(secret, body.secret_key, "knowledge")
-    elif body.secret_key:
-        fail(400, "knowledge.secret_key_without_secret", "choose a secret before a key")
+    del user_id, agent_id
+    if body.secret_value and not SAFE_ENV_KEY.fullmatch(body.secret_value):
+        fail(400, "knowledge.invalid_secret_value", "unsafe secret value name")
     if any(
         any(
             word in str(key).lower()
@@ -1162,29 +1079,18 @@ async def validate_knowledge_source(
         fail(
             400,
             "knowledge.secret_in_config",
-            "use secret_id instead of putting credentials in config",
+            "name a config map secret value instead of putting credentials in config",
         )
 
 
 async def knowledge_command(source: dict[str, Any]) -> dict[str, Any]:
-    credential = None
-    if source.get("secret_id"):
-        secret = await store.find_one("secrets", {"id": source["secret_id"]})
-        if not secret:
-            fail(409, "knowledge.secret_missing", "source credential no longer exists")
-        if not visible_to_agent(secret, source["agent_id"]):
-            fail(
-                403,
-                "knowledge.secret_not_visible",
-                "the source credential is no longer shared with this agent",
-            )
-        credential = secret_credential(secret, source.get("secret_key"), "knowledge")
+    """The credential is named, never carried: the agent reads it from its environment."""
     return {
         "source_id": source["id"],
         "name": source["name"],
         "kind": source["kind"],
         "url": source["url"],
-        "credential": credential,
+        "secret_value": source.get("secret_value"),
         "refresh_minutes": source["refresh_minutes"],
         "config": source.get("config", {}),
     }
@@ -1628,126 +1534,25 @@ async def import_agent_config_maps(
             "config_maps", map_id, p.user_id, agent_id, "config_map", "config map"
         )
         items.append(
-            {"source_id": row["id"], "name": row["name"], "values": row["values"]}
+            {
+                "source_id": row["id"],
+                "name": row["name"],
+                "title": row.get("title") or row["name"],
+                "description": row.get("description", ""),
+                "normal_values": row.get("normal_values") or {},
+                "secret_values": sorted(stored_secret_values(row)),
+                # Decrypted only to cross the authenticated agent channel, where the
+                # agent writes them into its own config-maps/.env.
+                "secret_entries": decrypt_secret_values(row),
+            }
         )
     if len(json.dumps(items).encode()) > 1_500_000:
         fail(413, "agent.import_too_large", "selected configuration maps are too large")
-    return await agent_storage_request(agent_id, p, "config.import", items=items)
-
-
-@app.get("/api/v1/agents/{agent_id}/secrets")
-async def list_agent_secrets(agent_id: str, p: Principal = Depends(principal)):
-    return await agent_storage_request(agent_id, p, "secret.list")
-
-
-@app.post("/api/v1/agents/{agent_id}/secrets", status_code=201)
-async def create_agent_secret(
-    agent_id: str, body: AgentSecretWrite, p: Principal = Depends(principal)
-):
-    return agent_storage_item(
-        await agent_storage_request(agent_id, p, "secret.create", **body.model_dump())
-    )
-
-
-@app.put("/api/v1/agents/{agent_id}/secrets/{secret_id}")
-async def update_agent_secret(
-    agent_id: str,
-    secret_id: str,
-    body: AgentSecretWrite,
-    p: Principal = Depends(principal),
-):
-    return agent_storage_item(
-        await agent_storage_request(
-            agent_id,
-            p,
-            "secret.update",
-            secret_id=secret_id,
-            **body.model_dump(),
-        )
-    )
-
-
-@app.delete("/api/v1/agents/{agent_id}/secrets/{secret_id}")
-async def delete_agent_secret(
-    agent_id: str, secret_id: str, p: Principal = Depends(principal)
-):
-    result = await agent_storage_request(
-        agent_id, p, "secret.delete", secret_id=secret_id
-    )
-    if not result.get("deleted"):
-        fail(404, "agent.secret_not_found", "agent secret not found")
-    return {"deleted": True}
-
-
-@app.post("/api/v1/agents/{agent_id}/secrets/import")
-async def import_agent_secrets(
-    agent_id: str,
-    body: AgentImportSelection,
-    p: Principal = Depends(principal),
-):
-    items = []
     try:
-        for secret_id in dict.fromkeys(body.ids):
-            row = await shared_account_row(
-                "secrets", secret_id, p.user_id, agent_id, "secret", "secret"
-            )
-            items.append(
-                {
-                    "source_id": row["id"],
-                    "name": row["name"],
-                    "values": decrypt_entries(row),
-                }
-            )
-        if len(json.dumps(items).encode()) > 1_500_000:
-            fail(413, "agent.import_too_large", "selected secrets are too large")
-        return await agent_storage_request(agent_id, p, "secret.import", items=items)
+        return await agent_storage_request(agent_id, p, "config.import", items=items)
     finally:
         for item in items:
-            item["values"] = {}
-
-
-@app.get("/api/v1/agents/{agent_id}/memories")
-async def list_agent_memories(
-    agent_id: str,
-    query: str = "",
-    limit: int = 100,
-    p: Principal = Depends(principal),
-):
-    await owned_agent(agent_id, p)
-    result = await plane.request(
-        agent_id,
-        "MEMORY_QUERY",
-        query=query[:1_000],
-        limit=max(1, min(limit, 500)),
-        include_restricted=True,
-    )
-    if not result.get("ok"):
-        fail(
-            400, "memory.query_failed", str(result.get("error", "memory query failed"))
-        )
-    return {"items": result.get("items", [])}
-
-
-@app.post("/api/v1/agents/{agent_id}/memories", status_code=201)
-async def create_agent_memory(
-    agent_id: str, body: MemoryWrite, p: Principal = Depends(principal)
-):
-    await owned_agent(agent_id, p)
-    result = await plane.request(agent_id, "MEMORY_STORE", **body.model_dump())
-    if not result.get("ok"):
-        fail(400, "memory.rejected", str(result.get("error", "memory was rejected")))
-    return result["memory"]
-
-
-@app.delete("/api/v1/agents/{agent_id}/memories/{memory_id}")
-async def delete_agent_memory(
-    agent_id: str, memory_id: str, p: Principal = Depends(principal)
-):
-    await owned_agent(agent_id, p)
-    result = await plane.request(agent_id, "MEMORY_DELETE", memory_id=memory_id)
-    if not result.get("ok"):
-        fail(404, "memory.not_found", "memory not found")
-    return {"deleted": True}
+            item["secret_entries"] = {}
 
 
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")
@@ -1775,20 +1580,20 @@ async def start_llm_authentication(
             "llm.auth_in_progress",
             "another LLM authentication flow is already running for this agent",
         )
-    credential = None
+    # Named, not carried: the agent reads the value out of its own environment.
+    secret_value = None
     if body.auth_method == "api_key":
-        if not body.secret_id:
+        if not body.secret_value:
             fail(
                 400,
                 "llm.secret_required",
-                "select a Zidane secret containing the API key",
+                "name the config map secret value holding the API key",
             )
-        secret = await shared_account_row(
-            "secrets", body.secret_id, p.user_id, agent_id, "secret", "secret"
-        )
-        credential = secret_credential(secret, body.secret_key, "llm")
-    elif body.secret_id:
-        fail(400, "llm.secret_not_allowed", "OAuth login does not use a Zidane secret")
+        if not SAFE_ENV_KEY.fullmatch(body.secret_value):
+            fail(400, "llm.invalid_secret_value", "unsafe secret value name")
+        secret_value = body.secret_value
+    elif body.secret_value:
+        fail(400, "llm.secret_not_allowed", "OAuth login does not use a secret value")
 
     flow_id = ident()
     timestamp = now()
@@ -1815,9 +1620,8 @@ async def start_llm_authentication(
         flow_id=flow_id,
         provider=body.provider,
         auth_method=body.auth_method,
-        credential=credential,
+        secret_value=secret_value,
     )
-    credential = None
     if not sent:
         await store.update(
             "llm_auth_flows",
@@ -2103,16 +1907,80 @@ async def delete_account_skill(skill_id: str, p: Principal = Depends(principal))
 async def list_maps(p: Principal = Depends(principal)):
     return {
         "items": [
-            {
-                "config_map_id": r["id"],
-                "name": r["name"],
-                "values": r["values"],
-                "visibility": r.get("visibility", "all"),
-                "agent_ids": r.get("agent_ids", []),
-                "updated_at": r["updated"],
-            }
+            config_map_payload(r)
             for r in await store.find_many("config_maps", {"user_id": p.user_id})
         ]
+    }
+
+
+def stored_secret_values(row: dict[str, Any] | None) -> dict[str, str]:
+    """Name -> ciphertext, as held on the account."""
+    values = (row or {}).get("secret_values")
+    return values if isinstance(values, dict) else {}
+
+
+def config_map_fields(body: Mapping, existing: dict[str, Any] | None) -> dict[str, Any]:
+    """Encrypt each supplied secret value; a null carries the stored one forward."""
+    stored = stored_secret_values(existing)
+    encrypted: dict[str, str] = {}
+    for key, value in body.secret_values.items():
+        if not SAFE_ENV_KEY.fullmatch(key):
+            fail(
+                400,
+                "config_map.invalid_secret_value",
+                f"unsafe secret value name: {key}",
+            )
+        if key.startswith(("ZIDANE_", "AI_AGENT_")):
+            fail(
+                400,
+                "config_map.reserved_secret_value",
+                f"reserved secret value name: {key}",
+            )
+        if value is None:
+            # Keep whatever is stored; a name with nothing stored stays declared but unset.
+            encrypted[key] = stored.get(key)
+            continue
+        if not value or len(value.encode()) > 1_000_000:
+            fail(
+                400,
+                "config_map.invalid_secret_value",
+                f"the value for {key} must contain 1 to 1000000 bytes",
+            )
+        encrypted[key] = store.crypto.encrypt(value.encode()).decode()
+    return {
+        "name": body.name,
+        "title": (body.title or body.name).strip(),
+        "description": (body.description or "").strip(),
+        "normal_values": body.normal_values,
+        "secret_values": encrypted,
+        **account_scope_fields(body),
+    }
+
+
+def decrypt_secret_values(row: dict[str, Any]) -> dict[str, str]:
+    """Plaintext, only ever for the authenticated agent channel."""
+    return {
+        key: store.crypto.decrypt(ciphertext.encode()).decode()
+        for key, ciphertext in stored_secret_values(row).items()
+        if ciphertext
+    }
+
+
+def config_map_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """Secret values are reported by name; a value is never returned to the browser."""
+    return {
+        "config_map_id": row["id"],
+        "name": row["name"],
+        "title": row.get("title") or row["name"],
+        "description": row.get("description", ""),
+        "normal_values": row.get("normal_values") or {},
+        "secret_values": [
+            {"key": key, "configured": bool(ciphertext)}
+            for key, ciphertext in sorted(stored_secret_values(row).items())
+        ],
+        "visibility": row.get("visibility", "all"),
+        "agent_ids": row.get("agent_ids", []),
+        "updated_at": row["updated"],
     }
 
 
@@ -2122,34 +1990,24 @@ async def put_map(map_id: str, body: Mapping, p: Principal = Depends(principal))
     await unique_account_name(
         "config_maps", body.name, p.user_id, "config_map", "config map", map_id
     )
-    scope = account_scope_fields(body)
     row = await store.find_one("config_maps", {"id": map_id})
     if row:
         owner(row["user_id"], p)
-        await store.update(
-            "config_maps",
-            map_id,
-            {"name": body.name, "values": body.values, **scope, "updated": now()},
-        )
+    fields = config_map_fields(body, row)
+    if row:
+        await store.update("config_maps", map_id, {**fields, "updated": now()})
     else:
         await store.insert(
             "config_maps",
             {
                 "id": map_id,
                 "user_id": p.user_id,
-                "name": body.name,
-                "values": body.values,
-                **scope,
+                **fields,
                 "created": now(),
                 "updated": now(),
             },
         )
-    return {
-        "config_map_id": map_id,
-        "name": body.name,
-        "values": body.values,
-        **scope,
-    }
+    return config_map_payload({**fields, "id": map_id, "updated": now()})
 
 
 @app.post("/api/v1/config-maps", status_code=201)
@@ -2167,69 +2025,47 @@ async def delete_map(map_id: str, p: Principal = Depends(principal)):
     return {"deleted": True}
 
 
-@app.get("/api/v1/secrets")
-async def list_secrets(p: Principal = Depends(principal)):
-    return {
-        "items": [
-            secret_payload(r)
-            for r in await store.find_many("secrets", {"user_id": p.user_id})
-        ]
-    }
-
-
-@app.post("/api/v1/secrets", status_code=201)
-async def create_secret(body: SecretWrite, p: Principal = Depends(principal)):
-    await validate_account_scope(body, p.user_id)
-    await unique_account_name("secrets", body.name, p.user_id, "secret", "secret")
-    timestamp = now()
-    row = {
-        "id": ident(),
-        "user_id": p.user_id,
-        "name": body.name,
-        "entries": merge_entries(body.values),
-        **account_scope_fields(body),
-        "created": timestamp,
-        "updated": timestamp,
-    }
-    await store.insert("secrets", row)
-    return secret_payload(row)
-
-
-@app.put("/api/v1/secrets/{secret_id}")
-async def update_secret(
-    secret_id: str, body: SecretWrite, p: Principal = Depends(principal)
+@app.get("/api/v1/agents/{agent_id}/memories")
+async def list_agent_memories(
+    agent_id: str,
+    query: str = "",
+    limit: int = 100,
+    p: Principal = Depends(principal),
 ):
-    secret = await store.find_one("secrets", {"id": secret_id})
-    if not secret:
-        fail(404, "secret.not_found", "secret not found")
-    owner(secret["user_id"], p)
-    await validate_account_scope(body, p.user_id)
-    await unique_account_name(
-        "secrets", body.name, p.user_id, "secret", "secret", exclude_id=secret_id
+    await owned_agent(agent_id, p)
+    result = await plane.request(
+        agent_id,
+        "MEMORY_QUERY",
+        query=query[:1_000],
+        limit=max(1, min(limit, 500)),
+        include_restricted=True,
     )
-    # A write replaces every key it names and drops the ones it omits, but a null
-    # value carries the stored entry forward. Either way the pre-map single value
-    # is folded into `entries` and cleared.
-    fields = {
-        "name": body.name,
-        "entries": merge_entries(body.values, secret_entries(secret)),
-        "ciphertext": None,
-        **account_scope_fields(body),
-        "updated": now(),
-    }
-    await store.update("secrets", secret_id, fields)
-    return secret_payload({**secret, **fields, "id": secret_id})
+    if not result.get("ok"):
+        fail(
+            400, "memory.query_failed", str(result.get("error", "memory query failed"))
+        )
+    return {"items": result.get("items", [])}
 
 
-@app.delete("/api/v1/secrets/{secret_id}")
-async def delete_secret(secret_id: str, p: Principal = Depends(principal)):
-    secret = await store.find_one("secrets", {"id": secret_id})
-    if not secret:
-        fail(404, "secret.not_found", "secret not found")
-    owner(secret["user_id"], p)
-    if await store.find_one("knowledge_sources", {"secret_id": secret_id}):
-        fail(409, "secret.in_use", "secret is referenced by a knowledge source")
-    await store.delete("secrets", secret_id)
+@app.post("/api/v1/agents/{agent_id}/memories", status_code=201)
+async def create_agent_memory(
+    agent_id: str, body: MemoryWrite, p: Principal = Depends(principal)
+):
+    await owned_agent(agent_id, p)
+    result = await plane.request(agent_id, "MEMORY_STORE", **body.model_dump())
+    if not result.get("ok"):
+        fail(400, "memory.rejected", str(result.get("error", "memory was rejected")))
+    return result["memory"]
+
+
+@app.delete("/api/v1/agents/{agent_id}/memories/{memory_id}")
+async def delete_agent_memory(
+    agent_id: str, memory_id: str, p: Principal = Depends(principal)
+):
+    await owned_agent(agent_id, p)
+    result = await plane.request(agent_id, "MEMORY_DELETE", memory_id=memory_id)
+    if not result.get("ok"):
+        fail(404, "memory.not_found", "memory not found")
     return {"deleted": True}
 
 
@@ -2241,24 +2077,20 @@ async def sync_agent(
     if not agent:
         fail(404, "agent.not_found", "agent not found")
     owner(agent["user_id"], p)
-    values, secrets_payload = {}, {}
+    values, secret_values = {}, {}
     for map_id in body.config_map_ids:
         row = await shared_account_row(
             "config_maps", map_id, p.user_id, agent_id, "config_map", "config map"
         )
-        values.update(row["values"])
-    for secret_id in body.secret_ids:
-        row = await shared_account_row(
-            "secrets", secret_id, p.user_id, agent_id, "secret", "secret"
-        )
-        secrets_payload[row["name"]] = decrypt_entries(row)
+        values.update(row.get("normal_values") or {})
+        secret_values.update(decrypt_secret_values(row))
     revision = ident()
     if not await plane.send(
         agent_id,
         "APPLY_STATE",
         revision=revision,
         config=values,
-        secrets=secrets_payload,
+        secrets=secret_values,
     ):
         fail(409, "agent.offline", "agent is not connected")
     await store.update("agents", agent_id, {"desired": revision})
@@ -2274,53 +2106,47 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
     agent has never imported are left alone; importing stays an explicit choice.
     """
     await owned_agent(agent_id, p)
-    skills, configs, secrets_payload = [], [], []
-    try:
-        for row in await store.find_many("skills", {"user_id": p.user_id}):
-            if visible_to_agent(row, agent_id):
-                skills.append(
-                    {
-                        "source_id": row["id"],
-                        "name": row["name"],
-                        "content": row["content"],
-                    }
-                )
-        for row in await store.find_many("config_maps", {"user_id": p.user_id}):
-            if visible_to_agent(row, agent_id):
-                configs.append(
-                    {
-                        "source_id": row["id"],
-                        "name": row["name"],
-                        "values": row["values"],
-                    }
-                )
-        for row in await store.find_many("secrets", {"user_id": p.user_id}):
-            if visible_to_agent(row, agent_id):
-                secrets_payload.append(
-                    {
-                        "source_id": row["id"],
-                        "name": row["name"],
-                        "values": decrypt_entries(row),
-                    }
-                )
-        payload = {"k": skills, "c": configs, "s": secrets_payload}
-        if len(json.dumps(payload).encode()) > 1_500_000:
-            fail(
-                413,
-                "agent.import_too_large",
-                "the account resources shared with this agent are too large to sync",
+    skills, configs = [], []
+    for row in await store.find_many("skills", {"user_id": p.user_id}):
+        if visible_to_agent(row, agent_id):
+            skills.append(
+                {
+                    "source_id": row["id"],
+                    "name": row["name"],
+                    "content": row["content"],
+                }
             )
+    for row in await store.find_many("config_maps", {"user_id": p.user_id}):
+        if visible_to_agent(row, agent_id):
+            configs.append(
+                {
+                    "source_id": row["id"],
+                    "name": row["name"],
+                    "title": row.get("title") or row["name"],
+                    "description": row.get("description", ""),
+                    "normal_values": row.get("normal_values") or {},
+                    "secret_values": sorted(stored_secret_values(row)),
+                    "secret_entries": decrypt_secret_values(row),
+                }
+            )
+    payload = {"k": skills, "c": configs}
+    if len(json.dumps(payload).encode()) > 1_500_000:
+        fail(
+            413,
+            "agent.import_too_large",
+            "the account resources shared with this agent are too large to sync",
+        )
+    try:
         return await agent_storage_request(
             agent_id,
             p,
             "account.refresh",
             skills=skills,
             configs=configs,
-            secrets=secrets_payload,
         )
     finally:
-        for item in secrets_payload:
-            item["values"] = {}
+        for item in configs:
+            item["secret_entries"] = {}
 
 
 @app.get("/api/v1/rooms")
@@ -2620,188 +2446,233 @@ async def download_agent_import(archive_id: str, token: str):
     return FileResponse(archive["path"], filename=f"{archive_id}.tar.gz")
 
 
-ARCHIVE_COLLECTIONS = {
-    "skills": "skills",
-    "config_maps": "config_maps",
-    "secrets": "secrets",
-}
-
-
-def archive_failure(error: account_archive.ArchiveError):
+def repository_failure(error: skill_repository.RepositoryError):
     fail(error.status, error.code, error.message)
 
 
-def archive_detail(kind: str, record: dict[str, Any]) -> str:
-    if kind == "skills":
-        return f"{len(record['content'])} bytes"
-    return f"{len(record['values' if kind == 'config_maps' else 'entries'])} keys"
+def repository_payload(row: dict[str, Any]) -> dict[str, Any]:
+    """The token is never returned, only whether one is stored."""
+    return {
+        "url": row["url"],
+        "provider": row["provider"],
+        "default_branch": row.get("default_branch") or "",
+        "token_configured": bool(row.get("token")),
+        "updated_at": row["updated"],
+    }
 
 
-def imported_scope(record: dict[str, Any], agents: dict[str, str]) -> dict[str, Any]:
-    """Visibility travels by agent name; an unknown name is dropped, never widened.
-
-    A `selected` list that resolves to nothing becomes `none` rather than `all`, so a
-    restore into an account without the original agents cannot over-share a resource.
-    """
-    if record["visibility"] != "selected":
-        return {"visibility": record["visibility"], "agent_ids": []}
-    agent_ids = list(
-        dict.fromkeys(agents[name] for name in record["agent_names"] if name in agents)
-    )
-    if not agent_ids:
-        return {"visibility": "none", "agent_ids": []}
-    return {"visibility": "selected", "agent_ids": agent_ids}
-
-
-async def apply_imported_resource(
-    kind: str,
-    record: dict[str, Any],
-    existing: dict[str, Any] | None,
-    resolution: str,
-    agents: dict[str, str],
+async def configured_repository(
     user_id: str,
-) -> str:
-    if existing and resolution != "overwrite":
-        return "skipped"
-    fields: dict[str, Any] = {
-        "name": record["name"],
-        **imported_scope(record, agents),
+) -> tuple[dict[str, Any], skill_repository.SkillRepository]:
+    row = await store.find_one("skill_repositories", {"user_id": user_id})
+    if not row:
+        fail(404, "repository.not_configured", "configure a skill repository first")
+    if not row.get("token"):
+        fail(409, "repository.no_token", "the skill repository has no access token")
+    token = store.crypto.decrypt(row["token"].encode()).decode()
+    try:
+        client = skill_repository.SkillRepository(row["url"], token, row["provider"])
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
+    return row, client
+
+
+@app.get("/api/v1/skill-repository")
+async def read_skill_repository(p: Principal = Depends(principal)):
+    row = await store.find_one("skill_repositories", {"user_id": p.user_id})
+    return (
+        repository_payload(row)
+        if row
+        else {
+            "url": "",
+            "provider": "",
+            "default_branch": "",
+            "token_configured": False,
+            "updated_at": 0,
+        }
+    )
+
+
+@app.put("/api/v1/skill-repository")
+async def write_skill_repository(
+    body: SkillRepositoryWrite, p: Principal = Depends(principal)
+):
+    try:
+        remote = skill_repository.parse_remote(body.url, body.provider)
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
+    existing = await store.find_one("skill_repositories", {"user_id": p.user_id})
+    if body.token is None and not (existing and existing.get("token")):
+        fail(
+            400, "repository.token_required", "an access token is needed the first time"
+        )
+    fields = {
+        "user_id": p.user_id,
+        "url": body.url.strip(),
+        "provider": remote["provider"],
+        "default_branch": (body.default_branch or "").strip(),
+        "token": store.crypto.encrypt(body.token.encode()).decode()
+        if body.token is not None
+        else existing["token"],
         "updated": now(),
     }
-    if kind == "skills":
-        if len(record["content"]) > 1_000_000:
-            fail(
-                400,
-                "archive.invalid_resource",
-                f"skill {record['name']} exceeds 1 MiB",
-            )
-        fields["content"] = record["content"]
-    elif kind == "config_maps":
-        fields["values"] = record["values"]
-    else:
-        # Re-encrypted under this deployment's master key, and the pre-map single
-        # value is cleared the same way an ordinary write clears it.
-        fields["entries"] = merge_entries(record["entries"])
-        fields["ciphertext"] = None
-    collection = ARCHIVE_COLLECTIONS[kind]
-    if existing:
-        await store.update(collection, existing["id"], fields)
-        return "updated"
-    await store.insert(
-        collection, {"id": ident(), "user_id": user_id, "created": now(), **fields}
-    )
-    return "created"
+    row_id = existing["id"] if existing else ident()
+    await store.update("skill_repositories", row_id, fields, upsert=True)
+    return repository_payload({**fields, "id": row_id})
 
 
-@app.post("/api/v1/account-export")
-async def export_account(body: AccountExportRequest, p: Principal = Depends(principal)):
-    """Package the account's shareable resources as a downloadable .tar.gz."""
-    agents = {
-        row["id"]: row["name"]
-        for row in await store.find_many("agents", {"user_id": p.user_id})
-    }
-    resources: dict[str, list[dict[str, Any]]] = {}
-    for kind in dict.fromkeys(body.kinds):
-        exported = []
-        for row in await store.find_many(
-            ARCHIVE_COLLECTIONS[kind], {"user_id": p.user_id}
-        ):
-            record = {
-                "name": row["name"],
-                "visibility": row.get("visibility", "all"),
-                "agent_names": [
-                    agents[agent_id]
-                    for agent_id in row.get("agent_ids") or []
-                    if agent_id in agents
-                ],
-            }
-            if kind == "skills":
-                record["content"] = row["content"]
-            elif kind == "config_maps":
-                record["values"] = row.get("values") or {}
-            else:
-                record["entries"] = decrypt_entries(row)
-                if not record["entries"]:
-                    continue
-            exported.append(record)
-        resources[kind] = exported
+@app.delete("/api/v1/skill-repository")
+async def delete_skill_repository(p: Principal = Depends(principal)):
+    row = await store.find_one("skill_repositories", {"user_id": p.user_id})
+    if not row:
+        fail(404, "repository.not_configured", "no skill repository is configured")
+    await store.delete("skill_repositories", row["id"])
+    return {"deleted": True}
+
+
+@app.get("/api/v1/skill-repository/branches")
+async def list_skill_repository_branches(p: Principal = Depends(principal)):
+    _, client = await configured_repository(p.user_id)
     try:
-        raw = account_archive.build(resources, body.passphrase)
-    except account_archive.ArchiveError as error:
-        archive_failure(error)
-    filename = f"zidane-account-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
-    return Response(
-        raw,
-        media_type="application/gzip",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Zidane-Checksum": hashlib.sha256(raw).hexdigest(),
-        },
-    )
+        return await client.branches()
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
 
 
-@app.post("/api/v1/account-imports")
-async def import_account(body: AccountImportRequest, p: Principal = Depends(principal)):
-    """Inspect or apply an account archive. A merge never deletes."""
-    try:
-        raw = base64.b64decode(body.archive_base64, validate=True)
-    except ValueError:
-        fail(400, "import.invalid_archive", "archive must be base64")
-    try:
-        archive = account_archive.read(raw, body.passphrase)
-    except account_archive.ArchiveError as error:
-        archive_failure(error)
-
-    agents = {
-        row["name"]: row["id"]
-        for row in await store.find_many("agents", {"user_id": p.user_id})
-    }
-    applying = body.mode == "apply"
-    items: list[dict[str, Any]] = []
-    counts: dict[str, dict[str, int]] = {}
-    for kind in account_archive.KINDS:
-        tally = counts.setdefault(
-            kind,
-            {"created": 0, "updated": 0, "skipped": 0}
-            if applying
-            else {"new": 0, "conflict": 0},
+@app.post("/api/v1/account/export", status_code=200)
+async def export_account_to_repository(
+    body: SkillPushRequest, p: Principal = Depends(principal)
+):
+    """Commit the account's skills and config maps onto a branch."""
+    row, client = await configured_repository(p.user_id)
+    skills = [
+        {"name": skill["name"], "content": skill["content"]}
+        for skill in await store.find_many(
+            "skills", {"user_id": p.user_id}, sort=[("name", 1)]
         )
-        for record in archive["resources"].get(kind) or []:
-            existing = await store.find_one(
-                ARCHIVE_COLLECTIONS[kind],
-                {"user_id": p.user_id, "name": record["name"]},
+    ]
+    config_maps = [
+        {
+            "name": row_map["name"],
+            "title": row_map.get("title") or row_map["name"],
+            "description": row_map.get("description", ""),
+            "normal_values": row_map.get("normal_values") or {},
+            # Names only. The values stay here, encrypted.
+            "secret_values": sorted(stored_secret_values(row_map)),
+        }
+        for row_map in await store.find_many(
+            "config_maps", {"user_id": p.user_id}, sort=[("name", 1)]
+        )
+    ]
+    if not skills and not config_maps:
+        fail(409, "repository.nothing_to_export", "this account has nothing to export")
+    try:
+        branch = skill_repository.valid_branch(body.branch)
+        base = skill_repository.valid_branch(
+            body.base
+            or row.get("default_branch")
+            or (await client.branches())["default_branch"]
+        )
+        files = skill_repository.build_files(skills, config_maps)
+        result = await client.push(branch, base, files, body.message)
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
+    return {
+        "skills": len(skills),
+        "config_maps": len(config_maps),
+        **result,
+    }
+
+
+@app.post("/api/v1/account/import", status_code=200)
+async def import_account_from_repository(
+    body: SkillPullRequest, p: Principal = Depends(principal)
+):
+    """Pull a branch's skills and config maps in: the branch wins, nothing is deleted."""
+    _, client = await configured_repository(p.user_id)
+    try:
+        branch = skill_repository.valid_branch(body.branch)
+        incoming = await client.pull(branch)
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
+
+    counts = {
+        "skills": {"created": 0, "updated": 0},
+        "config_maps": {"created": 0, "updated": 0},
+    }
+    items: list[dict[str, Any]] = []
+    for record in incoming["skills"]:
+        existing = await store.find_one(
+            "skills", {"user_id": p.user_id, "name": record["name"]}
+        )
+        fields = {
+            "name": record["name"],
+            "content": record["content"],
+            "updated": now(),
+        }
+        if existing:
+            await store.update("skills", existing["id"], fields)
+        else:
+            await store.insert(
+                "skills",
+                {
+                    "id": ident(),
+                    "user_id": p.user_id,
+                    "visibility": "all",
+                    "agent_ids": [],
+                    "created": now(),
+                    **fields,
+                },
             )
-            resolution = (
-                body.resolutions.get(f"{kind}:{record['name']}", "skip")
-                if existing
-                else "overwrite"
-            )
-            item = {
-                "kind": kind,
+        counts["skills"]["updated" if existing else "created"] += 1
+        items.append(
+            {
+                "kind": "skills",
                 "name": record["name"],
-                "status": "conflict" if existing else "new",
-                "detail": archive_detail(kind, record),
-                "resolution": resolution,
-                "unknown_agents": [
-                    name for name in record["agent_names"] if name not in agents
+                "outcome": "updated" if existing else "created",
+            }
+        )
+    for record in incoming["config_maps"]:
+        existing = await store.find_one(
+            "config_maps", {"user_id": p.user_id, "name": record["name"]}
+        )
+        stored = stored_secret_values(existing)
+        # A repository never carries a value, so every declared name keeps whatever
+        # the account already holds for it, and stays unset when it holds nothing.
+        fields = {
+            "name": record["name"],
+            "title": record["title"] or record["name"],
+            "description": record["description"],
+            "normal_values": record["normal_values"],
+            "secret_values": {key: stored.get(key) for key in record["secret_values"]},
+            "updated": now(),
+        }
+        if existing:
+            await store.update("config_maps", existing["id"], fields)
+        else:
+            await store.insert(
+                "config_maps",
+                {
+                    "id": ident(),
+                    "user_id": p.user_id,
+                    "visibility": "all",
+                    "agent_ids": [],
+                    "created": now(),
+                    **fields,
+                },
+            )
+        counts["config_maps"]["updated" if existing else "created"] += 1
+        items.append(
+            {
+                "kind": "config_maps",
+                "name": record["name"],
+                "outcome": "updated" if existing else "created",
+                "unset_secrets": [
+                    key for key in record["secret_values"] if not stored.get(key)
                 ],
             }
-            if applying:
-                item["outcome"] = await apply_imported_resource(
-                    kind, record, existing, resolution, agents, p.user_id
-                )
-                tally[item["outcome"]] += 1
-            else:
-                tally[item["status"]] += 1
-            items.append(item)
-    return {
-        "mode": body.mode,
-        "format_version": archive["format_version"],
-        "exported_at": archive["exported_at"],
-        "secrets_encrypted": archive["secrets_encrypted"],
-        "counts": counts,
-        "items": items,
-    }
+        )
+    return {"branch": branch, "counts": counts, "items": items}
 
 
 @app.get("/healthz")

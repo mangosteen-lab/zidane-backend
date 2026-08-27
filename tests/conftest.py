@@ -21,6 +21,9 @@ os.environ["ZIDANE_REDIS_URL"] = os.getenv(
     "ZIDANE_TEST_REDIS_URL", "redis://127.0.0.1:17079/15"
 )
 os.environ["ZIDANE_DATA_DIR"] = TEST_DATA_DIR
+# Keep the heartbeat out of the way: these tests assert on exact frame order, and a
+# PING can otherwise land between any two frames.
+os.environ.setdefault("ZIDANE_HEARTBEAT_INTERVAL_SECONDS", "3600")
 
 
 @pytest.fixture(scope="session", autouse=True)

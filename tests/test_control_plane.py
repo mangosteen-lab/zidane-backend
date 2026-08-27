@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import gzip
 import hashlib
-import io
 import json
 import os
 import time
@@ -28,6 +26,20 @@ class FakeWebSocket:
 
     async def close(self, **_kwargs) -> None:
         return None
+
+
+def agent_receive(ws):
+    """Next agent frame, answering heartbeats on the way.
+
+    PING is on a timer, so it can land between any two frames; a test that asserts on
+    frame order has to step over it rather than depend on how long it ran for. It has
+    to answer as a real agent would, or the server closes on the pong deadline.
+    """
+    while True:
+        message = ws.receive_json()
+        if message.get("type") != "PING":
+            return message
+        ws.send_json({"type": "PONG", "ping_sent_at": message.get("sent_at")})
 
 
 async def assert_cross_replica_routing() -> None:
@@ -105,23 +117,34 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
     config = client.post(
         "/api/v1/config-maps",
         headers=headers,
-        json={"name": "runtime", "values": {"LOG_LEVEL": "info"}},
-    )
-    assert config.status_code == 201
-    secret = client.post(
-        "/api/v1/secrets",
-        headers=headers,
         json={
-            "name": "MODEL_TOKEN",
-            "values": {"api_key": "never-return-this", "org_id": "org-42"},
+            "name": "runtime",
+            "title": "Runtime",
+            "description": "Shared runtime settings.",
+            "normal_values": {"LOG_LEVEL": "info"},
+            "secret_values": {"MODEL_TOKEN": "never-return-this"},
         },
     )
-    assert secret.status_code == 201
-    assert secret.json()["keys"] == ["api_key", "org_id"]
-    assert secret.json()["visibility"] == "all"
-    listed_secrets = client.get("/api/v1/secrets", headers=headers).json()["items"]
-    assert listed_secrets[0]["entry_count"] == 2
-    assert "never-return-this" not in json.dumps(listed_secrets)
+    assert config.status_code == 201
+    assert config.json()["title"] == "Runtime"
+    assert config.json()["secret_values"] == [
+        {"key": "MODEL_TOKEN", "configured": True}
+    ]
+    # The value is stored, but never handed back.
+    assert "never-return-this" not in json.dumps(
+        client.get("/api/v1/config-maps", headers=headers).json()
+    )
+    assert config.json()["visibility"] == "all"
+    # A reserved name cannot be declared as a secret value.
+    reserved = client.post(
+        "/api/v1/config-maps",
+        headers=headers,
+        json={"name": "bad", "secret_values": {"ZIDANE_AGENT_API_KEY": "x"}},
+    )
+    assert reserved.status_code == 400
+    assert (
+        reserved.json()["detail"]["error"]["code"] == "config_map.reserved_secret_value"
+    )
     key_response = client.post(
         "/api/v1/agent-keys", headers=headers, json={"name": "test-agent"}
     )
@@ -156,7 +179,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                         "resources": [
                             "skills",
                             "config_maps",
-                            "secrets",
+                            "llm_profiles",
                             "llm_profiles",
                         ],
                     },
@@ -185,7 +208,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 },
             }
         )
-        registered = ws.receive_json()
+        registered = agent_receive(ws)
         assert registered["type"] == "REGISTERED"
         agent_id = registered["agent_id"]
         first_session = registered["session_token"]
@@ -200,7 +223,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "capacity": 1,
                 }
             )
-            second_agent_id = second_ws.receive_json()["agent_id"]
+            second_agent_id = agent_receive(second_ws)["agent_id"]
 
         agents = client.get("/api/v1/agents", headers=headers).json()["items"]
         assert agents[0]["agent_id"] == agent_id
@@ -248,7 +271,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         assert changed.status_code == 202
         assert changed.json()["name"] == "worker-primary"
         assert changed.json()["update_status"] == "pending"
-        info_state = ws.receive_json()
+        info_state = agent_receive(ws)
         assert info_state["type"] == "APPLY_AGENT_INFO"
         assert info_state["capacity"] == 3
         ws.send_json(
@@ -279,25 +302,23 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             json={
                 "provider": "openai",
                 "auth_method": "api_key",
-                "secret_id": secret.json()["secret_id"],
-                "secret_key": "api_key",
+                "secret_value": "MODEL_TOKEN",
             },
         )
         assert auth_started.status_code == 202
         auth_flow_id = auth_started.json()["flow_id"]
-        auth_command = ws.receive_json()
+        auth_command = agent_receive(ws)
         assert auth_command["type"] == "LLM_AUTH_START"
         assert auth_command["flow_id"] == auth_flow_id
-        assert auth_command["credential"] == "never-return-this"
-        assert "credential" not in auth_started.text
+        assert auth_command["secret_value"] == "MODEL_TOKEN"
+        assert "credential" not in auth_command
         overlapping_auth = client.post(
             f"/api/v1/agents/{agent_id}/llm-auth",
             headers=headers,
             json={
                 "provider": "openai",
                 "auth_method": "api_key",
-                "secret_id": secret.json()["secret_id"],
-                "secret_key": "api_key",
+                "secret_value": "MODEL_TOKEN",
             },
         )
         assert overlapping_auth.status_code == 409
@@ -342,7 +363,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         )
         assert oauth_started.status_code == 202
         oauth_flow_id = oauth_started.json()["flow_id"]
-        assert ws.receive_json()["type"] == "LLM_AUTH_START"
+        assert agent_receive(ws)["type"] == "LLM_AUTH_START"
         ws.send_json(
             {
                 "type": "LLM_AUTH_PROMPT",
@@ -372,7 +393,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             json={"prompt_id": "login-method", "value": "device_code"},
         )
         assert answered.status_code == 202
-        auth_input = ws.receive_json()
+        auth_input = agent_receive(ws)
         assert auth_input["type"] == "LLM_AUTH_INPUT"
         assert auth_input["value"] == "device_code"
         ws.send_json(
@@ -408,16 +429,15 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "name": "OpenAI primary",
                     "provider": "openai",
                     "model": "gpt-5",
-                    "secret_name": "OPENAI",
-                    "secret_key": "api_key",
+                    "secret_value": "MODEL_TOKEN",
                     "thinking_level": "high",
                 },
             )
-            create_request = ws.receive_json()
+            create_request = agent_receive(ws)
             assert create_request["type"] == "AGENT_DATA"
             assert create_request["operation"] == "llm.create"
             # The credential is named, never carried.
-            assert create_request["secret_name"] == "OPENAI"
+            assert create_request["secret_value"] == "MODEL_TOKEN"
             assert "credential" not in create_request
             assert "never-return-this" not in json.dumps(create_request)
             ws.send_json(
@@ -431,8 +451,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                             "name": create_request["name"],
                             "provider": "openai",
                             "model": "gpt-5",
-                            "secret_name": "OPENAI",
-                            "secret_key": "api_key",
+                            "secret_value": "MODEL_TOKEN",
                             "is_default": True,
                         }
                     },
@@ -448,7 +467,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/llm-profile/profile-1",
                 headers=headers,
             )
-            select_request = ws.receive_json()
+            select_request = agent_receive(ws)
             assert select_request["operation"] == "llm.select"
             assert select_request["profile_id"] == "profile-1"
             ws.send_json(
@@ -470,16 +489,16 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "name": "Bad",
                     "provider": "openai",
                     "model": "gpt-5",
-                    "secret_name": "ABSENT",
+                    "secret_value": "ABSENT_KEY",
                 },
             )
-            refuse_request = ws.receive_json()
+            refuse_request = agent_receive(ws)
             ws.send_json(
                 {
                     "type": "AGENT_DATA_RESULT",
                     "request_id": refuse_request["request_id"],
                     "ok": False,
-                    "error": "this agent has no secret named ABSENT",
+                    "error": "no config map declares ABSENT_KEY",
                 }
             )
             refused = refusing.result(timeout=2)
@@ -500,7 +519,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             json={"text": "say hello"},
         )
         assert prompted.status_code == 202
-        prompt_message = ws.receive_json()
+        prompt_message = agent_receive(ws)
         assert prompt_message["type"] == "PROMPT"
         # The agent resolves its own profile; the frame carries at most an id.
         assert prompt_message["profile_id"] == ""
@@ -559,7 +578,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         assert again.status_code == 202
         assert again.json()["conversation_id"] == prompted.json()["conversation_id"]
         assert (
-            ws.receive_json()["conversation_id"] == prompted.json()["conversation_id"]
+            agent_receive(ws)["conversation_id"] == prompted.json()["conversation_id"]
         )
         assert (
             client.get(f"/api/v1/agents/{agent_id}", headers=headers).json()[
@@ -577,7 +596,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             json={"text": "fresh start"},
         )
         assert after_reset.json()["conversation_id"] == reset.json()["conversation_id"]
-        assert ws.receive_json()["conversation_id"] == reset.json()["conversation_id"]
+        assert agent_receive(ws)["conversation_id"] == reset.json()["conversation_id"]
 
         source = client.post(
             f"/api/v1/agents/{agent_id}/knowledge-sources",
@@ -586,14 +605,12 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "name": "Engineering handbook",
                 "kind": "http",
                 "url": "https://kb.example.test/handbook.md",
-                "secret_id": secret.json()["secret_id"],
-                "secret_key": "api_key",
+                "secret_value": "MODEL_TOKEN",
                 "refresh_minutes": 60,
             },
         )
         assert source.status_code == 201
-        assert source.json()["credential_configured"] is True
-        assert "secret_id" not in source.json()
+        assert source.json()["secret_value"] == "MODEL_TOKEN"
         source_id = source.json()["source_id"]
         assert (
             client.get(
@@ -607,9 +624,11 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             headers=headers,
         )
         assert syncing.status_code == 202
-        source_state = ws.receive_json()
+        source_state = agent_receive(ws)
         assert source_state["type"] == "APPLY_KNOWLEDGE_SOURCE"
-        assert source_state["credential"] == "never-return-this"
+        # Named, never carried: the agent reads the value from its environment.
+        assert source_state["secret_value"] == "MODEL_TOKEN"
+        assert "credential" not in source_state
         ws.send_json(
             {
                 "type": "KNOWLEDGE_SYNCED",
@@ -629,7 +648,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
 
         exported = client.post(f"/api/v1/agents/{agent_id}/export", headers=headers)
         assert exported.status_code == 202
-        export_command = ws.receive_json()
+        export_command = agent_receive(ws)
         assert export_command["type"] == "EXPORT"
         upload = urlsplit(export_command["upload_url"])
         archive_bytes = b"portable-agent-archive"
@@ -656,7 +675,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             },
         )
         assert imported.status_code == 202
-        import_command = ws.receive_json()
+        import_command = agent_receive(ws)
         assert import_command["type"] == "IMPORT"
         archive_download = urlsplit(import_command["download_url"])
         assert (
@@ -683,7 +702,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "ttl_days": 90,
                 },
             )
-            memory_request = ws.receive_json()
+            memory_request = agent_receive(ws)
             assert memory_request["type"] == "MEMORY_STORE"
             memory_id = "memory-1"
             ws.send_json(
@@ -706,7 +725,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/memories?query=production",
                 headers=headers,
             )
-            memory_query = ws.receive_json()
+            memory_query = agent_receive(ws)
             assert memory_query["type"] == "MEMORY_QUERY"
             ws.send_json(
                 {
@@ -728,7 +747,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/memories/{memory_id}",
                 headers=headers,
             )
-            memory_delete = ws.receive_json()
+            memory_delete = agent_receive(ws)
             assert memory_delete["type"] == "MEMORY_DELETE"
             ws.send_json(
                 {
@@ -744,7 +763,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/skills",
                 headers=headers,
             )
-            skill_list_request = ws.receive_json()
+            skill_list_request = agent_receive(ws)
             assert skill_list_request["type"] == "AGENT_DATA"
             assert skill_list_request["operation"] == "skill.list"
             ws.send_json(
@@ -766,7 +785,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                     "content": "---\nname: deployment-checks\ndescription: Verify deployments\n---\n",
                 },
             )
-            skill_create_request = ws.receive_json()
+            skill_create_request = agent_receive(ws)
             assert skill_create_request["operation"] == "skill.create"
             assert skill_create_request["name"] == "Deployment checks"
             ws.send_json(
@@ -790,7 +809,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/skills/skill-1",
                 headers=headers,
             )
-            skill_get_request = ws.receive_json()
+            skill_get_request = agent_receive(ws)
             assert skill_get_request["operation"] == "skill.get"
             assert skill_get_request["skill_id"] == "skill-1"
             ws.send_json(
@@ -817,13 +836,17 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 headers=headers,
                 json={"ids": [config.json()["config_map_id"]]},
             )
-            config_import_request = ws.receive_json()
+            config_import_request = agent_receive(ws)
             assert config_import_request["operation"] == "config.import"
             assert config_import_request["items"] == [
                 {
                     "source_id": config.json()["config_map_id"],
                     "name": "runtime",
-                    "values": {"LOG_LEVEL": "info"},
+                    "title": "Runtime",
+                    "description": "Shared runtime settings.",
+                    "normal_values": {"LOG_LEVEL": "info"},
+                    "secret_values": ["MODEL_TOKEN"],
+                    "secret_entries": {"MODEL_TOKEN": "never-return-this"},
                 }
             ]
             ws.send_json(
@@ -853,7 +876,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 f"/api/v1/agents/{agent_id}/config-maps/local-config-1",
                 headers=headers,
             )
-            config_get_request = ws.receive_json()
+            config_get_request = agent_receive(ws)
             assert config_get_request["operation"] == "config.get"
             assert config_get_request["config_id"] == "local-config-1"
             ws.send_json(
@@ -878,41 +901,6 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "LOG_LEVEL": "info"
             }
 
-            importing_secret = executor.submit(
-                client.post,
-                f"/api/v1/agents/{agent_id}/secrets/import",
-                headers=headers,
-                json={"ids": [secret.json()["secret_id"]]},
-            )
-            secret_import_request = ws.receive_json()
-            assert secret_import_request["operation"] == "secret.import"
-            assert secret_import_request["items"][0]["values"] == {
-                "api_key": "never-return-this",
-                "org_id": "org-42",
-            }
-            ws.send_json(
-                {
-                    "type": "AGENT_DATA_RESULT",
-                    "request_id": secret_import_request["request_id"],
-                    "ok": True,
-                    "result": {
-                        "items": [
-                            {
-                                "secret_id": "local-secret-1",
-                                "name": "MODEL_TOKEN",
-                                "source": {
-                                    "scope": "account",
-                                    "id": secret.json()["secret_id"],
-                                },
-                            }
-                        ]
-                    },
-                }
-            )
-            imported_secret_response = importing_secret.result(timeout=2)
-            assert imported_secret_response.status_code == 200
-            assert "never-return-this" not in imported_secret_response.text
-
         with client.websocket_connect("/ws/agent") as ws2:
             ws2.send_json(
                 {
@@ -935,7 +923,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 json={"text": "@all review the deployment plan"},
             )
             assert set(group.json()["deliveries"]) == {agent_id, agent2_id}
-            first_prompt = ws.receive_json()
+            first_prompt = agent_receive(ws)
             second_prompt = ws2.receive_json()
             ws.send_json(
                 {
@@ -987,19 +975,14 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             headers=headers,
             json={
                 "config_map_ids": [config.json()["config_map_id"]],
-                "secret_ids": [secret.json()["secret_id"]],
             },
         )
         assert synced.status_code == 202
-        applied = ws.receive_json()
+        applied = agent_receive(ws)
         assert applied["type"] == "APPLY_STATE"
         assert applied["config"] == {"LOG_LEVEL": "info"}
-        assert applied["secrets"] == {
-            "MODEL_TOKEN": {
-                "api_key": "never-return-this",
-                "org_id": "org-42",
-            }
-        }
+        # Values are not stored on this side, so a push carries none.
+        assert applied["secrets"] == {"MODEL_TOKEN": "never-return-this"}
 
     with client.websocket_connect("/ws/agent") as ws:
         ws.send_json(
@@ -1011,7 +994,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "capacity": 2,
             }
         )
-        reconnected = ws.receive_json()
+        reconnected = agent_receive(ws)
         assert reconnected["type"] == "REGISTERED"
         assert reconnected["agent_id"] == agent_id
         assert reconnected["session_token"] != first_session
@@ -1025,7 +1008,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "name": "worker-1",
             }
         )
-        rejected = ws.receive_json()
+        rejected = agent_receive(ws)
         assert rejected["code"] == "auth.invalid_session"
 
     with client.websocket_connect("/ws/agent") as ws:
@@ -1038,7 +1021,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
                 "capacity": 2,
             }
         )
-        assert ws.receive_json()["type"] == "REGISTERED"
+        assert agent_receive(ws)["type"] == "REGISTERED"
 
     assert client.get("/api/v1/agents", headers=second_headers).json()["items"] == []
     assert (
@@ -1104,9 +1087,11 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
     assert database.tokens.find_one({"_id": hashlib.sha256(token.encode()).hexdigest()})
     assert database.agents.find_one({"_id": agent_id})["name"] == "worker-primary"
     assert database.agent_sessions.count_documents({"agent_id": agent_id}) == 1
-    stored_secret = database.secrets.find_one({"name": "MODEL_TOKEN"})
-    assert sorted(stored_secret["entries"]) == ["api_key", "org_id"]
-    assert "never-return-this" not in json.dumps(stored_secret["entries"])
+    stored_map = database.config_maps.find_one({"name": "runtime"})
+    assert sorted(stored_map["secret_values"]) == ["MODEL_TOKEN"]
+    assert "never-return-this" not in json.dumps(stored_map["secret_values"])
+    # There is no separate secret collection any more.
+    assert "secrets" not in database.list_collection_names()
 
 
 def register_storage_agent(client: TestClient, headers: dict[str, str], name: str):
@@ -1129,7 +1114,7 @@ def register_storage_agent(client: TestClient, headers: dict[str, str], name: st
             },
         }
     )
-    return ws, ws.receive_json()["agent_id"]
+    return ws, agent_receive(ws)["agent_id"]
 
 
 def test_account_resources_are_only_shared_with_permitted_agents(client) -> None:
@@ -1146,7 +1131,7 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
             headers=headers,
             json={
                 "name": "restricted-runtime",
-                "values": {"LOG_LEVEL": "debug"},
+                "normal_values": {"LOG_LEVEL": "debug"},
                 "visibility": "selected",
                 "agent_ids": [granted_id],
             },
@@ -1182,34 +1167,20 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"]["error"]["code"] == "skill.duplicate_name"
 
-        secret = client.post(
-            "/api/v1/secrets",
-            headers=headers,
-            json={
-                "name": "RESTRICTED_TOKEN",
-                "values": {"api_key": "granted-agents-only"},
-                "visibility": "selected",
-                "agent_ids": [granted_id],
-            },
-        )
-        assert secret.status_code == 201
-
-        # An agent outside the list can neither import nor be handed the value.
+        # An agent outside the list cannot import either kind.
         for path, body in (
             ("skills/import", {"ids": [skill.json()["skill_id"]]}),
             ("config-maps/import", {"ids": [config.json()["config_map_id"]]}),
-            ("secrets/import", {"ids": [secret.json()["secret_id"]]}),
         ):
             refused = client.post(
                 f"/api/v1/agents/{denied_id}/{path}", headers=headers, json=body
             )
             assert refused.status_code == 403
             assert refused.json()["detail"]["error"]["code"].endswith("not_visible")
-            assert "granted-agents-only" not in refused.text
         refused_sync = client.post(
             f"/api/v1/agents/{denied_id}/sync",
             headers=headers,
-            json={"secret_ids": [secret.json()["secret_id"]]},
+            json={"config_map_ids": [config.json()["config_map_id"]]},
         )
         assert refused_sync.status_code == 403
         # A permitted agent is sent the current values, in one refresh command.
@@ -1219,11 +1190,11 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
                 f"/api/v1/agents/{granted_id}/account-sync",
                 headers=headers,
             )
-            command = granted_ws.receive_json()
+            command = agent_receive(granted_ws)
             assert command["operation"] == "account.refresh"
             assert command["skills"][0]["content"] == "# Restricted runbook\n"
-            assert command["configs"][0]["values"] == {"LOG_LEVEL": "debug"}
-            assert command["secrets"][0]["values"] == {"api_key": "granted-agents-only"}
+            assert command["configs"][0]["normal_values"] == {"LOG_LEVEL": "debug"}
+            assert command["configs"][0]["secret_entries"] == {}
             granted_ws.send_json(
                 {
                     "type": "AGENT_DATA_RESULT",
@@ -1232,22 +1203,19 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
                     "result": {
                         "skills": {"updated": 1},
                         "configs": {"updated": 1},
-                        "secrets": {"updated": 1},
                     },
                 }
             )
-            result = resync.result(timeout=2)
-            assert result.status_code == 200
-            assert "granted-agents-only" not in result.text
+            assert resync.result(timeout=2).status_code == 200
 
             # Revoking visibility leaves nothing for the agent to refresh from.
             assert (
                 client.put(
-                    f"/api/v1/secrets/{secret.json()['secret_id']}",
+                    f"/api/v1/config-maps/{config.json()['config_map_id']}",
                     headers=headers,
                     json={
-                        "name": "RESTRICTED_TOKEN",
-                        "values": {"api_key": "granted-agents-only"},
+                        "name": "restricted-runtime",
+                        "normal_values": {"LOG_LEVEL": "debug"},
                         "visibility": "none",
                     },
                 ).status_code
@@ -1258,19 +1226,15 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
                 f"/api/v1/agents/{granted_id}/account-sync",
                 headers=headers,
             )
-            revoked_command = granted_ws.receive_json()
-            assert revoked_command["secrets"] == []
+            revoked_command = agent_receive(granted_ws)
             assert len(revoked_command["skills"]) == 1
-            assert (
-                revoked_command["configs"][0]["source_id"]
-                == (config.json()["config_map_id"])
-            )
+            assert revoked_command["configs"] == []
             granted_ws.send_json(
                 {
                     "type": "AGENT_DATA_RESULT",
                     "request_id": revoked_command["request_id"],
                     "ok": True,
-                    "result": {"secrets": {"removed": 1}},
+                    "result": {"configs": {"removed": 1}},
                 }
             )
             assert revoked.result(timeout=2).status_code == 200
@@ -1279,217 +1243,184 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
         denied_ws.__exit__(None, None, None)
 
 
-def test_editing_a_secret_keeps_the_values_it_does_not_rewrite(client) -> None:
-    """A null value carries the stored entry forward; values are never readable."""
-    from app.main import store
+def test_account_resources_round_trip_through_a_git_repository(
+    client, monkeypatch
+) -> None:
+    """Export commits every skill to a branch; import pulls that branch back in."""
+    import httpx
 
-    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
+    from app import skill_repository
+
+    # A GitHub stand-in: enough of the Git Data and contents APIs to round-trip.
+    committed: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/skills":
+            return httpx.Response(200, json={"default_branch": "main"})
+        if path == "/repos/acme/skills/branches":
+            return httpx.Response(200, json=[{"name": "main"}, {"name": "shared"}])
+        if path == "/repos/acme/skills/git/ref/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "base-sha"}})
+        if path == "/repos/acme/skills/git/commits/base-sha":
+            return httpx.Response(200, json={"tree": {"sha": "base-tree"}})
+        if path == "/repos/acme/skills/git/trees" and request.method == "POST":
+            body = json.loads(request.content)
+            assert body["base_tree"] == "base-tree"
+            for entry in body["tree"]:
+                committed[entry["path"]] = entry["content"]
+            return httpx.Response(201, json={"sha": "new-tree"})
+        if path == "/repos/acme/skills/git/commits" and request.method == "POST":
+            return httpx.Response(201, json={"sha": "new-commit"})
+        if path.startswith("/repos/acme/skills/git/ref/heads/"):
+            return httpx.Response(404, json={})
+        if path == "/repos/acme/skills/git/refs" and request.method == "POST":
+            return httpx.Response(201, json={})
+        if path.startswith("/repos/acme/skills/contents/"):
+            wanted = path[len("/repos/acme/skills/contents/") :]
+            if wanted in committed:
+                return httpx.Response(
+                    200,
+                    json={
+                        "encoding": "base64",
+                        "content": base64.b64encode(
+                            committed[wanted].encode()
+                        ).decode(),
+                    },
+                )
+            # A directory listing: whatever sits directly under this path.
+            names = [
+                name.split("/")[-1]
+                for name in committed
+                if name.startswith(f"{wanted}/")
+                and name.count("/") == wanted.count("/") + 1
+            ]
+            if not names:
+                return httpx.Response(404, json={})
+            return httpx.Response(
+                200, json=[{"name": name, "type": "file"} for name in names]
+            )
+        return httpx.Response(404, json={})
+
+    async def fake_open(self):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(skill_repository.SkillRepository, "_open", fake_open)
+
     headers = {
         "Authorization": "Bearer "
         + client.post(
             "/api/v1/auth/signup",
-            json={"email": "keeper@example.test", "password": "keeper-password-123"},
+            json={"email": "gitskills@example.test", "password": "git-password-123"},
         ).json()["access_token"]
     }
-
-    created = client.post(
-        "/api/v1/secrets",
-        headers=headers,
-        json={
-            "name": "provider",
-            "values": {"api_key": "keep-me", "org_id": "org-1", "drop_me": "stale"},
-        },
-    )
-    assert created.status_code == 201
-    secret_id = created.json()["secret_id"]
-    original = database.secrets.find_one({"_id": secret_id})["entries"]
-
-    # Rename and re-scope while replacing one value, keeping one, and dropping one.
-    edited = client.put(
-        f"/api/v1/secrets/{secret_id}",
-        headers=headers,
-        json={
-            "name": "provider-renamed",
-            "values": {"api_key": None, "org_id": "org-2"},
-            "visibility": "none",
-        },
-    )
-    assert edited.status_code == 200
-    assert edited.json()["keys"] == ["api_key", "org_id"]
-    assert edited.json()["visibility"] == "none"
-
-    entries = database.secrets.find_one({"_id": secret_id})["entries"]
-    assert entries["api_key"] == original["api_key"]
-    assert store.crypto.decrypt(entries["api_key"].encode()).decode() == "keep-me"
-    assert store.crypto.decrypt(entries["org_id"].encode()).decode() == "org-2"
-    assert "drop_me" not in entries
-    assert "keep-me" not in json.dumps(
-        client.get("/api/v1/secrets", headers=headers).json()
-    )
-
-    # There is nothing to carry forward for a key the secret does not already hold.
-    for body, expected in (
-        ({"name": "provider-renamed", "values": {"api_key": None, "new": None}}, "put"),
-        ({"name": "fresh", "values": {"api_key": None}}, "post"),
-    ):
-        response = (
-            client.put(f"/api/v1/secrets/{secret_id}", headers=headers, json=body)
-            if expected == "put"
-            else client.post("/api/v1/secrets", headers=headers, json=body)
-        )
-        assert response.status_code == 400
-        assert response.json()["detail"]["error"]["code"] == "secret.unknown_key"
-
-
-def test_account_archive_round_trips_and_merges_without_deleting(client) -> None:
-    """Export/import moves account resources; import adds and overwrites, never deletes."""
-    import base64 as b64
-    import tarfile as tf
-
-    from app.main import store
-
-    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
-
-    def account(email: str) -> dict[str, str]:
-        return {
-            "Authorization": "Bearer "
-            + client.post(
-                "/api/v1/auth/signup",
-                json={"email": email, "password": "archive-password-123"},
-            ).json()["access_token"]
-        }
-
-    source = account("archive-source@example.test")
-    source_id = client.get("/api/v1/users/me", headers=source).json()["user_id"]
-    # A bare agent row is enough: scope validation only checks existence and ownership.
-    database.agents.insert_one(
-        {"_id": "archive-agent", "user_id": source_id, "name": "worker-a"}
-    )
-
     client.post(
         "/api/v1/skills",
-        headers=source,
-        json={"name": "triage", "content": "# Triage\nSteps.", "visibility": "all"},
+        headers=headers,
+        json={
+            "name": "deploy-checks",
+            "content": "---\nname: deploy-checks\n---\n# Deploy checks\n",
+            "visibility": "all",
+        },
     )
     client.post(
         "/api/v1/config-maps",
-        headers=source,
+        headers=headers,
         json={
             "name": "runtime",
-            "values": {"LOG_LEVEL": "debug"},
-            "visibility": "none",
-        },
-    )
-    client.post(
-        "/api/v1/secrets",
-        headers=source,
-        json={
-            "name": "MODEL_TOKEN",
-            "values": {"api_key": "archived-secret-value"},
-            "visibility": "selected",
-            "agent_ids": ["archive-agent"],
+            "title": "Runtime",
+            "normal_values": {"LOG_LEVEL": "info"},
+            "secret_values": {"MODEL_TOKEN": "atl-secret"},
         },
     )
 
-    exported = client.post(
-        "/api/v1/account-export",
-        headers=source,
-        json={"passphrase": "correct passphrase"},
-    )
-    assert exported.status_code == 200
-    assert exported.headers["content-type"] == "application/gzip"
-    assert ".tar.gz" in exported.headers["content-disposition"]
-    raw = exported.content
-    # The credential must not be legible anywhere in the archive.
-    assert b"archived-secret-value" not in gzip.decompress(raw)
-    with tf.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
-        names = archive.getnames()
-    # The manifest is written first so a reader can plan before extracting.
-    assert names[0] == "manifest.json"
-    assert any(name.startswith("secrets/") for name in names)
-
-    encoded = b64.b64encode(raw).decode()
-    wrong = client.post(
-        "/api/v1/account-imports",
-        headers=source,
-        json={"archive_base64": encoded, "passphrase": "not it", "mode": "inspect"},
-    )
-    assert wrong.status_code == 400
-    assert wrong.json()["detail"]["error"]["code"] == "archive.wrong_passphrase"
-
-    # --- restoring into a second account ---
-    target = account("archive-target@example.test")
-    target_id = client.get("/api/v1/users/me", headers=target).json()["user_id"]
-    client.post(
-        "/api/v1/skills",
-        headers=target,
-        json={"name": "local-only", "content": "# Keep me", "visibility": "all"},
-    )
-    body = {"archive_base64": encoded, "passphrase": "correct passphrase"}
-    plan = client.post(
-        "/api/v1/account-imports", headers=target, json={**body, "mode": "inspect"}
-    ).json()
-    assert plan["secrets_encrypted"] is True
-    assert {item["status"] for item in plan["items"]} == {"new"}
-    assert plan["counts"]["secrets"] == {"new": 1, "conflict": 0}
-    # Inspecting changes nothing.
-    assert database.skills.count_documents({"user_id": target_id}) == 1
-
-    applied = client.post(
-        "/api/v1/account-imports", headers=target, json={**body, "mode": "apply"}
-    ).json()
-    assert applied["counts"]["skills"] == {"created": 1, "updated": 0, "skipped": 0}
-    restored = database.secrets.find_one({"user_id": target_id, "name": "MODEL_TOKEN"})
+    # A token is required the first time, and is never handed back.
     assert (
-        store.crypto.decrypt(restored["entries"]["api_key"].encode()).decode()
-        == "archived-secret-value"
+        client.put(
+            "/api/v1/skill-repository",
+            headers=headers,
+            json={"url": "https://github.com/acme/skills"},
+        ).status_code
+        == 400
     )
-    # worker-a does not exist here, so a selected list narrows rather than widening.
-    assert restored["visibility"] == "none"
-    assert restored["agent_ids"] == []
-    assert [
-        item["unknown_agents"] for item in applied["items"] if item["kind"] == "secrets"
-    ] == [["worker-a"]]
-    # A merge never deletes what the archive omits.
-    assert database.skills.find_one({"user_id": target_id, "name": "local-only"})
-
-    # --- a conflict is skipped unless the caller resolves it ---
-    edited = database.skills.find_one({"user_id": target_id, "name": "triage"})
-    client.put(
-        f"/api/v1/skills/{edited['_id']}",
-        headers=target,
-        json={"name": "triage", "content": "# Edited locally", "visibility": "all"},
+    configured = client.put(
+        "/api/v1/skill-repository",
+        headers=headers,
+        json={"url": "https://github.com/acme/skills.git", "token": "ghp-secret-token"},
     )
-    second = client.post(
-        "/api/v1/account-imports", headers=target, json={**body, "mode": "apply"}
-    ).json()
-    assert second["counts"]["skills"] == {"created": 0, "updated": 0, "skipped": 1}
+    assert configured.status_code == 200
+    assert configured.json()["provider"] == "github"
+    assert configured.json()["token_configured"] is True
     assert (
-        database.skills.find_one({"_id": edited["_id"]})["content"]
-        == "# Edited locally"
+        "ghp-secret-token"
+        not in client.get("/api/v1/skill-repository", headers=headers).text
     )
 
-    resolved = client.post(
-        "/api/v1/account-imports",
-        headers=target,
-        json={**body, "mode": "apply", "resolutions": {"skills:triage": "overwrite"}},
-    ).json()
-    assert resolved["counts"]["skills"] == {"created": 0, "updated": 1, "skipped": 0}
-    assert (
-        database.skills.find_one({"_id": edited["_id"]})["content"]
-        == "# Triage\nSteps."
+    listed = client.get("/api/v1/skill-repository/branches", headers=headers)
+    assert listed.json() == {"default_branch": "main", "branches": ["main", "shared"]}
+
+    pushed = client.post(
+        "/api/v1/account/export", headers=headers, json={"branch": "skills/from-zidane"}
     )
-    # Restoring into the account that owns worker-a keeps the selected visibility.
-    back = client.post(
-        "/api/v1/account-imports",
-        headers=source,
-        json={
-            **body,
-            "mode": "apply",
-            "resolutions": {"secrets:MODEL_TOKEN": "overwrite"},
-        },
+    assert pushed.status_code == 200
+    assert pushed.json() == {
+        "skills": 1,
+        "config_maps": 1,
+        "branch": "skills/from-zidane",
+        "base": "main",
+        "files": ["config-maps/runtime.json", "skills/deploy-checks.md"],
+    }
+    assert (
+        committed["skills/deploy-checks.md"]
+        == "---\nname: deploy-checks\n---\n# Deploy checks\n"
+    )
+    exported_map = json.loads(committed["config-maps/runtime.json"])
+    assert exported_map["title"] == "Runtime"
+    assert exported_map["normal_values"] == {"LOG_LEVEL": "info"}
+    # Names travel; the value stays in the account.
+    assert exported_map["secret_values"] == ["MODEL_TOKEN"]
+    assert "atl-secret" not in json.dumps(exported_map)
+
+    # A branch name that would escape its path is refused before any request is made.
+    assert (
+        client.post(
+            "/api/v1/account/export", headers=headers, json={"branch": "../evil"}
+        ).json()["detail"]["error"]["code"]
+        == "repository.invalid_branch"
+    )
+
+    # Pulling the branch back updates both kinds in place rather than duplicating them.
+    pulled = client.post(
+        "/api/v1/account/import", headers=headers, json={"branch": "skills/from-zidane"}
+    )
+    assert pulled.status_code == 200
+    assert pulled.json()["counts"] == {
+        "skills": {"created": 0, "updated": 1},
+        "config_maps": {"created": 0, "updated": 1},
+    }
+    assert len(client.get("/api/v1/skills", headers=headers).json()["items"]) == 1
+    # The value the repository could not carry is still the one held here.
+    restored = client.get("/api/v1/config-maps", headers=headers).json()["items"][0]
+    assert restored["secret_values"] == [{"key": "MODEL_TOKEN", "configured": True}]
+
+    # Anything new on the branch is created, with its secret names declared but unset.
+    committed["skills/incident.md"] = "---\nname: incident\n---\n# Incident\n"
+    committed["config-maps/jira.json"] = json.dumps(
+        {
+            "title": "Jira",
+            "normal_values": {"JIRA_URL": "https://x"},
+            "secret_values": ["JIRA_TOKEN"],
+        }
+    )
+    again = client.post(
+        "/api/v1/account/import", headers=headers, json={"branch": "skills/from-zidane"}
     ).json()
-    assert back["counts"]["secrets"] == {"created": 0, "updated": 1, "skipped": 0}
-    original = database.secrets.find_one({"user_id": source_id, "name": "MODEL_TOKEN"})
-    assert original["visibility"] == "selected"
-    assert original["agent_ids"] == ["archive-agent"]
+    assert again["counts"]["skills"]["created"] == 1
+    assert again["counts"]["config_maps"]["created"] == 1
+    jira = [item for item in again["items"] if item["name"] == "jira"][0]
+    assert jira["unset_secrets"] == ["JIRA_TOKEN"]
+    # The skill's own frontmatter names it, not the file.
+    assert "incident" in [
+        item["name"]
+        for item in client.get("/api/v1/skills", headers=headers).json()["items"]
+    ]
