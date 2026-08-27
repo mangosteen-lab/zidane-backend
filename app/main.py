@@ -3343,7 +3343,15 @@ async def agent_socket(ws: WebSocket):
                         "external_bytes",
                         "cpu_user_micros",
                         "cpu_system_micros",
+                        "cpu_percent",
+                        "memory_total_bytes",
+                        "disk_used_bytes",
+                        "disk_total_bytes",
                         "load_average",
+                        # Which model the agent is actually running under, as it
+                        # reports it — the profile is agent-owned, so this is the
+                        # only place the control plane can learn it.
+                        "llm",
                     )
                     if key in message
                 }
