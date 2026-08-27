@@ -1872,8 +1872,9 @@ def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> No
             assert created.status_code == 201
             assert created.json()["id"] == "task-1"
 
-            # Running on demand returns as soon as the agent has started: a task can
-            # take minutes, and its outcome is read back from the history.
+            # Running on demand returns as soon as the agent has taken the run — which
+            # may mean queued behind another: a task can take minutes, and its outcome is
+            # read back from the history.
             running = executor.submit(
                 client.post,
                 f"/api/v1/agents/{agent_id}/crontab/task-1/run",
@@ -1887,10 +1888,12 @@ def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> No
                     "type": "AGENT_DATA_RESULT",
                     "request_id": run_request["request_id"],
                     "ok": True,
-                    "result": {"started": True},
+                    "result": {"started": False, "queued": True},
                 }
             )
-            assert running.result(timeout=2).status_code == 202
+            queued_run = running.result(timeout=2)
+            assert queued_run.status_code == 202
+            assert queued_run.json() == {"started": False, "queued": True}
 
             # A schedule the agent cannot parse is the agent's verdict, not ours.
             rejecting = executor.submit(

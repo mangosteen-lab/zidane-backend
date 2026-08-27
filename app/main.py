@@ -1888,11 +1888,17 @@ async def run_crontab_task(
 ):
     """Start a task now.
 
-    Returns as soon as the agent has started the run: a scheduled task can take minutes,
-    and the outcome is read back from its history rather than waited on here.
+    Returns as soon as the agent has taken the run, which may mean queued behind another:
+    a scheduled task can take minutes, and the outcome is read back from its history
+    rather than waited on here.
     """
-    await agent_storage_request(agent_id, p, "cron.run", min_version=4, task_id=task_id)
-    return {"started": True}
+    result = await agent_storage_request(
+        agent_id, p, "cron.run", min_version=4, task_id=task_id
+    )
+    return {
+        "started": bool(result.get("started", True)),
+        "queued": bool(result.get("queued", False)),
+    }
 
 
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")
