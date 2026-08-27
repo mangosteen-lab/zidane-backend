@@ -515,6 +515,23 @@ class AgentSkillWrite(BaseModel):
     content: str = Field(min_length=1, max_length=1_000_000)
 
 
+class CronTaskWrite(BaseModel):
+    """A scheduled task, as the browser sends it.
+
+    Times are epoch milliseconds so the wire format carries no timezone: the agent
+    evaluates every schedule in UTC. `skills` names skills already installed on the
+    agent; the agent rejects the task if none of them are.
+    """
+
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2_000)
+    schedule: str = Field(min_length=1, max_length=200)
+    skills: list[str] = Field(default_factory=list, max_length=25)
+    starts_at: int | None = None
+    ends_at: int | None = None
+    enabled: bool = True
+
+
 class AgentConfigWrite(BaseModel):
     """`name` is the record's file name on the agent, so it has to be a safe key.
 
@@ -1816,6 +1833,66 @@ async def delete_agent_config_map(
     if not result.get("deleted"):
         fail(404, "agent.config_not_found", "agent configuration not found")
     return {"deleted": True}
+
+
+@app.get("/api/v1/agents/{agent_id}/crontab")
+async def list_crontab(agent_id: str, p: Principal = Depends(principal)):
+    return await agent_storage_request(agent_id, p, "cron.list", min_version=4)
+
+
+@app.post("/api/v1/agents/{agent_id}/crontab", status_code=201)
+async def create_crontab_task(
+    agent_id: str, body: CronTaskWrite, p: Principal = Depends(principal)
+):
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id, p, "cron.create", min_version=4, **body.model_dump()
+        )
+    )
+
+
+@app.put("/api/v1/agents/{agent_id}/crontab/{task_id}")
+async def update_crontab_task(
+    agent_id: str,
+    task_id: str,
+    body: CronTaskWrite,
+    p: Principal = Depends(principal),
+):
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "cron.update",
+            min_version=4,
+            task_id=task_id,
+            **body.model_dump(),
+        )
+    )
+
+
+@app.delete("/api/v1/agents/{agent_id}/crontab/{task_id}")
+async def delete_crontab_task(
+    agent_id: str, task_id: str, p: Principal = Depends(principal)
+):
+    result = await agent_storage_request(
+        agent_id, p, "cron.delete", min_version=4, task_id=task_id
+    )
+    if not result.get("deleted"):
+        fail(404, "agent.cron_not_found", "scheduled task not found")
+    return {"deleted": True}
+
+
+@app.post("/api/v1/agents/{agent_id}/crontab/{task_id}/run", status_code=202)
+async def run_crontab_task(
+    agent_id: str, task_id: str, p: Principal = Depends(principal)
+):
+    """Start a task now.
+
+    Returns as soon as the agent has started the run: a scheduled task can take minutes,
+    and the outcome is read back from its history rather than waited on here.
+    """
+    await agent_storage_request(agent_id, p, "cron.run", min_version=4, task_id=task_id)
+    return {"started": True}
 
 
 @app.get("/api/v1/agents/{agent_id}/llm-profiles")

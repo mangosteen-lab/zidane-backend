@@ -1785,3 +1785,129 @@ def test_a_thread_on_an_agent_message_replies_to_that_agent(client) -> None:
                 break
             time.sleep(0.05)
         assert listed["working"] is False
+
+
+def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> None:
+    """Crontab is agent-owned: the control plane relays, it never stores or schedules.
+
+    The backend has no scheduler by design, so every crontab route is a synchronous
+    `AGENT_DATA` round trip. An agent that predates the feature has to say so, or the
+    browser would show an empty task list that silently discards everything written to it.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "cron@example.test", "password": "cron-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "cron"}
+    ).json()["api_key"]
+    stale_key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "stale"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as stale_ws:
+        stale_ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": stale_key,
+                "name": "worker-stale",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 3, "resources": []}},
+            }
+        )
+        stale_id = agent_receive(stale_ws)["agent_id"]
+        refused = client.get(f"/api/v1/agents/{stale_id}/crontab", headers=headers)
+        assert refused.status_code == 409
+        assert (
+            refused.json()["detail"]["error"]["code"] == "agent.storage_not_supported"
+        )
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-cron",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {
+                    "agent_storage": {"version": 4, "resources": ["crontab"]}
+                },
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            creating = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/crontab",
+                headers=headers,
+                json={
+                    "name": "Nightly sweep",
+                    "description": "Check the queue.",
+                    "schedule": "0 2 * * *",
+                    "skills": ["ops"],
+                    "starts_at": None,
+                    "ends_at": None,
+                    "enabled": True,
+                },
+            )
+            request = agent_receive_type(ws, "AGENT_DATA")
+            assert request["operation"] == "cron.create"
+            assert request["schedule"] == "0 2 * * *"
+            assert request["skills"] == ["ops"]
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": request["request_id"],
+                    "ok": True,
+                    "result": {"item": {"id": "task-1", "name": request["name"]}},
+                }
+            )
+            created = creating.result(timeout=2)
+            assert created.status_code == 201
+            assert created.json()["id"] == "task-1"
+
+            # Running on demand returns as soon as the agent has started: a task can
+            # take minutes, and its outcome is read back from the history.
+            running = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/crontab/task-1/run",
+                headers=headers,
+            )
+            run_request = agent_receive_type(ws, "AGENT_DATA")
+            assert run_request["operation"] == "cron.run"
+            assert run_request["task_id"] == "task-1"
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": run_request["request_id"],
+                    "ok": True,
+                    "result": {"started": True},
+                }
+            )
+            assert running.result(timeout=2).status_code == 202
+
+            # A schedule the agent cannot parse is the agent's verdict, not ours.
+            rejecting = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/crontab",
+                headers=headers,
+                json={"name": "Bad", "schedule": "not a schedule"},
+            )
+            bad_request = agent_receive_type(ws, "AGENT_DATA")
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": bad_request["request_id"],
+                    "ok": False,
+                    "error": "schedule must have five fields: minute hour day-of-month month day-of-week",
+                }
+            )
+            rejected = rejecting.result(timeout=2)
+            assert rejected.status_code == 400
+            assert "five fields" in rejected.json()["detail"]["error"]["message"]
