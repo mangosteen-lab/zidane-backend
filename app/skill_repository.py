@@ -66,7 +66,8 @@ def skill_name(path: str, content: str) -> str:
 def _frontmatter_value(block: str, key: str) -> str:
     for line in block.splitlines():
         name, separator, value = line.partition(":")
-        if separator and name.strip() == key:
+        # Top level only: an indented key belongs to whatever mapping it sits under.
+        if separator and not name[:1].isspace() and name == key:
             return value.strip().strip("\"'")
     return ""
 
@@ -96,7 +97,7 @@ def with_skill_identity(content: str, skill_id: str) -> str:
     lines = block.group(1).splitlines()
     for index, line in enumerate(lines):
         name, separator, _ = line.partition(":")
-        if separator and name.strip() == "id":
+        if separator and not name[:1].isspace() and name == "id":
             lines[index] = f"id: {skill_id}"
             break
     else:
