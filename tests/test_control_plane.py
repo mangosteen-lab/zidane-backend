@@ -1993,3 +1993,142 @@ def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> No
             rejected = rejecting.result(timeout=2)
             assert rejected.status_code == 400
             assert "five fields" in rejected.json()["detail"]["error"]["message"]
+
+
+def test_publishing_an_agent_skill_creates_or_updates_the_account_copy(client) -> None:
+    """An agent's own skill can be promoted, and the two levels stay one skill.
+
+    Which of create or update it is follows from the id in the skill's frontmatter, so a
+    copy that came from the account pushes its edits back to the row it came from and a
+    locally written one becomes a new row keeping the id it was born with.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "publish@example.test", "password": "publish-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "publisher"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-publish",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {
+                    "agent_storage": {"version": 5, "resources": ["skills"]}
+                },
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        local_content = (
+            "---\nid: agent-minted-1\nname: runbook\ndescription: What we did\n---\n"
+            "\n# Runbook\n"
+        )
+
+        def answer(expected: str, result: dict) -> dict:
+            request = agent_receive(ws)
+            assert request["type"] == "AGENT_DATA"
+            assert request["operation"] == expected
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": request["request_id"],
+                    "ok": True,
+                    "result": result,
+                }
+            )
+            return request
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            publishing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/skills/agent-skill-1/publish",
+                headers=headers,
+            )
+            answer(
+                "skill.get",
+                {
+                    "item": {
+                        "skill_id": "agent-skill-1",
+                        "name": "Runbook",
+                        "content": local_content,
+                        "source": {"scope": "agent"},
+                    }
+                },
+            )
+            # The agent is told which row its copy now belongs to, so the next sync
+            # updates that directory instead of importing a twin of it.
+            adopt = answer("skill.adopt", {"item": {"skill_id": "agent-minted-1"}})
+            assert adopt["skill_id"] == "agent-skill-1"
+            assert adopt["source_id"] == "agent-minted-1"
+            published = publishing.result(timeout=2)
+
+        assert published.status_code == 200
+        assert published.json()["outcome"] == "created"
+        assert published.json()["linked"] is True
+        # The id the skill was born with becomes the account row's own id.
+        assert published.json()["skill_id"] == "agent-minted-1"
+        # A promoted skill is shared with the agent that wrote it and nothing else.
+        assert published.json()["visibility"] == "selected"
+        assert published.json()["agent_ids"] == [agent_id]
+        assert published.json()["content"] == local_content
+
+        # Publishing the same skill again pushes its edits back to that row rather than
+        # growing a second copy of it.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            republishing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/skills/agent-skill-1/publish",
+                headers=headers,
+            )
+            answer(
+                "skill.get",
+                {
+                    "item": {
+                        "skill_id": "agent-skill-1",
+                        "name": "Runbook",
+                        "content": local_content.replace("# Runbook", "# Runbook v2"),
+                        "source": {"scope": "account", "id": "agent-minted-1"},
+                    }
+                },
+            )
+            answer("skill.adopt", {"item": {"skill_id": "agent-minted-1"}})
+            again = republishing.result(timeout=2)
+
+        assert again.json()["outcome"] == "updated"
+        assert "# Runbook v2" in again.json()["content"]
+        assert len(client.get("/api/v1/skills", headers=headers).json()["items"]) == 1
+
+        # A name another skill already holds is refused, not merged into it.
+        client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={"name": "Taken", "content": "# Taken\n"},
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            clashing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/skills/agent-skill-2/publish",
+                headers=headers,
+            )
+            answer(
+                "skill.get",
+                {
+                    "item": {
+                        "skill_id": "agent-skill-2",
+                        "name": "Taken",
+                        "content": "---\nid: agent-minted-2\nname: taken\n---\n# Mine\n",
+                        "source": {"scope": "agent"},
+                    }
+                },
+            )
+            refused = clashing.result(timeout=2)
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["error"]["code"] == "skill.duplicate_name"

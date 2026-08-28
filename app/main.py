@@ -1786,6 +1786,77 @@ async def update_agent_skill(
     )
 
 
+@app.post("/api/v1/agents/{agent_id}/skills/{skill_id}/publish")
+async def publish_agent_skill(
+    agent_id: str, skill_id: str, p: Principal = Depends(principal)
+):
+    """Copy an agent's own skill up to the account, or push its edits back.
+
+    Which of the two it is follows from the id the skill carries: a copy that came from
+    an account row updates that row, and anything else becomes a new one. A new row is
+    shared with the agent that wrote it and nothing else — a skill written for one
+    workflow should not land in every agent's directory the moment it is promoted.
+    """
+    item = agent_storage_item(
+        await agent_storage_request(agent_id, p, "skill.get", skill_id=skill_id)
+    )
+    name = str(item.get("name") or "").strip()
+    content = str(item.get("content") or "")
+    if not name or not content:
+        fail(502, "agent.storage_invalid_response", "agent returned an invalid skill")
+    source = item.get("source") if isinstance(item.get("source"), dict) else {}
+    declared = skill_repository.skill_identity(content) or str(source.get("id") or "")
+    existing = (
+        await store.find_one("skills", {"user_id": p.user_id, "id": declared})
+        if declared
+        else None
+    )
+    await unique_account_name(
+        "skills",
+        name,
+        p.user_id,
+        "skill",
+        "skill",
+        exclude_id=existing["id"] if existing else None,
+    )
+    row_id = existing["id"] if existing else await claimed_skill_id(content)
+    fields = {
+        "name": name,
+        "content": skill_repository.with_skill_identity(content, row_id),
+        "updated": now(),
+    }
+    if existing:
+        await store.update("skills", row_id, fields)
+    else:
+        await store.insert(
+            "skills",
+            {
+                "id": row_id,
+                "user_id": p.user_id,
+                "visibility": "selected",
+                "agent_ids": [agent_id],
+                "created": now(),
+                **fields,
+            },
+        )
+    # Bind the agent's copy to the row so the next sync updates it rather than importing
+    # a second copy beside it. An agent too old to know the operation keeps its own id,
+    # which the account row has just taken as its own — so that sync still matches.
+    linked = True
+    try:
+        await agent_storage_request(
+            agent_id, p, "skill.adopt", skill_id=skill_id, source_id=row_id
+        )
+    except HTTPException:
+        linked = row_id == skill_repository.skill_identity(content)
+    row = await store.find_one("skills", {"id": row_id})
+    return {
+        **account_skill_payload(row, include_content=True),
+        "outcome": "updated" if existing else "created",
+        "linked": linked,
+    }
+
+
 @app.delete("/api/v1/agents/{agent_id}/skills/{skill_id}")
 async def delete_agent_skill(
     agent_id: str, skill_id: str, p: Principal = Depends(principal)
