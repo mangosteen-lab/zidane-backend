@@ -32,6 +32,10 @@ MAX_FILES = 2_000
 SAFE_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 SAFE_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 FRONTMATTER_NAME = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
+FRONTMATTER_BLOCK = re.compile(
+    r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL
+)
+SAFE_IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}")
 TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 
 
@@ -57,6 +61,48 @@ def skill_name(path: str, content: str) -> str:
             if separator and key.strip() == "name" and value.strip():
                 return value.strip().strip("\"'")[:120]
     return path.rsplit("/", 1)[-1].removesuffix(".md")[:120]
+
+
+def _frontmatter_value(block: str, key: str) -> str:
+    for line in block.splitlines():
+        name, separator, value = line.partition(":")
+        if separator and name.strip() == key:
+            return value.strip().strip("\"'")
+    return ""
+
+
+def skill_identity(content: str) -> str:
+    """The id a SKILL.md declares, the way a knowledge article declares its own.
+
+    Identity travels in the file so that an account row, an agent's copy, and a blob on
+    a branch are recognisably the same skill after any of them is renamed. Anything that
+    is not a plain id is read as no id at all, and earns a freshly minted one.
+    """
+    block = FRONTMATTER_BLOCK.match(content or "")
+    if not block:
+        return ""
+    value = _frontmatter_value(block.group(1), "id")
+    return value if SAFE_IDENTITY.fullmatch(value) else ""
+
+
+def with_skill_identity(content: str, skill_id: str) -> str:
+    """The same content, declaring `skill_id`. Whatever it declared before does not survive."""
+    text = content or ""
+    block = FRONTMATTER_BLOCK.match(text)
+    # A file with no frontmatter declares no description either, so a skill runtime
+    # already skips it; a block holding just the id leaves it no worse off.
+    if not block:
+        return f"---\nid: {skill_id}\n---\n{text}"
+    lines = block.group(1).splitlines()
+    for index, line in enumerate(lines):
+        name, separator, _ = line.partition(":")
+        if separator and name.strip() == "id":
+            lines[index] = f"id: {skill_id}"
+            break
+    else:
+        lines.insert(0, f"id: {skill_id}")
+    body = text[block.end() :]
+    return "---\n" + "\n".join(lines) + "\n---\n" + body
 
 
 def valid_branch(value: str) -> str:
@@ -507,6 +553,7 @@ class SkillRepository:
                     )
                 skills.append(
                     {
+                        "id": skill_identity(content),
                         "name": skill_name(path, content),
                         "content": content,
                         "path": path,
@@ -661,9 +708,11 @@ def build_files(
         return f"{stem}{suffix}"
 
     for skill in skills:
-        files[f"{SKILLS_DIRECTORY}/{unique(slug(skill['name']), '.md')}"] = skill[
-            "content"
-        ]
+        # The exported file carries the account row's id, so a branch that is pulled back
+        # — here or into another account — updates the same skill instead of a namesake.
+        files[f"{SKILLS_DIRECTORY}/{unique(slug(skill['name']), '.md')}"] = (
+            with_skill_identity(skill["content"], skill["id"])
+        )
     used.clear()
     for config_map in config_maps:
         document = {

@@ -651,6 +651,20 @@ SAFE_PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}")
 MAX_SECRET_BYTES = 1_000_000
 
 
+async def claimed_skill_id(content: str) -> str:
+    """The id this content may keep, or a fresh one.
+
+    A skill carries its id in its own frontmatter, so a copy promoted from an agent, a
+    file pulled from a branch, and a paste of either stay the same skill. An id already
+    belonging to another row is not transferable that way: identity is asserted by
+    whoever mints it, never by submitted content.
+    """
+    declared = skill_repository.skill_identity(content)
+    if declared and not await store.find_one("skills", {"id": declared}):
+        return declared
+    return ident()
+
+
 def account_skill_payload(
     row: dict[str, Any], *, include_content: bool = False
 ) -> dict[str, Any]:
@@ -2306,11 +2320,12 @@ async def create_account_skill(body: SkillWrite, p: Principal = Depends(principa
     await validate_account_scope(body, p.user_id)
     await unique_account_name("skills", body.name, p.user_id, "skill", "skill")
     timestamp = now()
+    skill_id = await claimed_skill_id(body.content)
     row = {
-        "id": ident(),
+        "id": skill_id,
         "user_id": p.user_id,
         "name": body.name,
-        "content": body.content,
+        "content": skill_repository.with_skill_identity(body.content, skill_id),
         **account_scope_fields(body),
         "created": timestamp,
         "updated": timestamp,
@@ -2333,7 +2348,9 @@ async def update_account_skill(
     )
     fields = {
         "name": body.name,
-        "content": body.content,
+        # The row's own id is written back over whatever the submitted content declares,
+        # so editing a skill can neither drop its identity nor rebind it to another one.
+        "content": skill_repository.with_skill_identity(body.content, skill_id),
         **account_scope_fields(body),
         "updated": now(),
     }
@@ -2561,7 +2578,9 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                 {
                     "source_id": row["id"],
                     "name": row["name"],
-                    "content": row["content"],
+                    "content": skill_repository.with_skill_identity(
+                        row["content"], row["id"]
+                    ),
                 }
             )
     for row in await store.find_many("config_maps", {"user_id": p.user_id}):
@@ -3051,7 +3070,7 @@ async def export_account_to_repository(
     """Commit the account's skills and config maps onto a branch."""
     row, client = await configured_repository(p.user_id)
     skills = [
-        {"name": skill["name"], "content": skill["content"]}
+        {"id": skill["id"], "name": skill["name"], "content": skill["content"]}
         for skill in await store.find_many(
             "skills", {"user_id": p.user_id}, sort=[("name", 1)]
         )
@@ -3128,21 +3147,49 @@ async def import_account_from_repository(
     }
     items: list[dict[str, Any]] = []
     for record in incoming["skills"]:
-        existing = await store.find_one(
+        # The id the file declares is what says which skill this is. The name is only a
+        # label, and matching on it is what used to turn a rename on the branch into a
+        # second copy here; a file that has never carried an id still matches by name.
+        if record["id"]:
+            existing = await store.find_one(
+                "skills", {"user_id": p.user_id, "id": record["id"]}
+            )
+        else:
+            existing = await store.find_one(
+                "skills", {"user_id": p.user_id, "name": record["name"]}
+            )
+        namesake = await store.find_one(
             "skills", {"user_id": p.user_id, "name": record["name"]}
+        )
+        if namesake and (not existing or namesake["id"] != existing["id"]):
+            # Names are unique per account, so a rename that collides is reported rather
+            # than applied: a branch cannot silently merge two skills into one.
+            items.append(
+                {
+                    "kind": "skills",
+                    "name": record["name"],
+                    "outcome": "conflict",
+                    "detail": "another skill already has this name",
+                }
+            )
+            continue
+        skill_id = (
+            existing["id"] if existing else await claimed_skill_id(record["content"])
         )
         fields = {
             "name": record["name"],
-            "content": record["content"],
+            "content": skill_repository.with_skill_identity(
+                record["content"], skill_id
+            ),
             "updated": now(),
         }
         if existing:
-            await store.update("skills", existing["id"], fields)
+            await store.update("skills", skill_id, fields)
         else:
             await store.insert(
                 "skills",
                 {
-                    "id": ident(),
+                    "id": skill_id,
                     "user_id": p.user_id,
                     "visibility": "all",
                     "agent_ids": [],

@@ -1149,7 +1149,11 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
             },
         )
         assert skill.status_code == 201
-        assert skill.json()["size_bytes"] == len("# Restricted runbook\n")
+        # A skill is stamped with its own id, so every copy of the file — on an agent, in
+        # a branch, pasted anywhere — still says which skill it is.
+        stamped = f"---\nid: {skill.json()['skill_id']}\n---\n# Restricted runbook\n"
+        assert skill.json()["content"] == stamped
+        assert skill.json()["size_bytes"] == len(stamped.encode())
         listed_skills = client.get("/api/v1/skills", headers=headers).json()["items"]
         assert listed_skills[0]["visibility"] == "selected"
         assert "content" not in listed_skills[0]
@@ -1157,7 +1161,7 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
             client.get(
                 f"/api/v1/skills/{skill.json()['skill_id']}", headers=headers
             ).json()["content"]
-            == "# Restricted runbook\n"
+            == stamped
         )
         duplicate = client.post(
             "/api/v1/skills",
@@ -1182,7 +1186,10 @@ def test_account_resources_are_only_shared_with_permitted_agents(client) -> None
             )
             command = agent_receive(granted_ws)
             assert command["operation"] == "account.refresh"
-            assert command["skills"][0]["content"] == "# Restricted runbook\n"
+            # The agent's copy carries the account row's id, so the two levels agree on
+            # which skill it is without keeping a mapping on either side.
+            assert command["skills"][0]["source_id"] == skill.json()["skill_id"]
+            assert command["skills"][0]["content"] == stamped
             assert command["configs"][0]["normal_values"] == {"LOG_LEVEL": "debug"}
             assert command["configs"][0]["secret_entries"] == {}
             granted_ws.send_json(
@@ -1304,7 +1311,7 @@ def test_account_resources_round_trip_through_a_git_repository(
             json={"email": "gitskills@example.test", "password": "git-password-123"},
         ).json()["access_token"]
     }
-    client.post(
+    skill_id = client.post(
         "/api/v1/skills",
         headers=headers,
         json={
@@ -1312,7 +1319,7 @@ def test_account_resources_round_trip_through_a_git_repository(
             "content": "---\nname: deploy-checks\n---\n# Deploy checks\n",
             "visibility": "all",
         },
-    )
+    ).json()["skill_id"]
     client.post(
         "/api/v1/config-maps",
         headers=headers,
@@ -1361,9 +1368,11 @@ def test_account_resources_round_trip_through_a_git_repository(
         "base": "main",
         "files": ["config-maps/runtime.json", "skills/deploy-checks.md"],
     }
+    # The file carries the account row's id, which is what lets a pull find the same
+    # skill again after it has been renamed on the branch.
     assert (
         committed["skills/deploy-checks.md"]
-        == "---\nname: deploy-checks\n---\n# Deploy checks\n"
+        == f"---\nid: {skill_id}\nname: deploy-checks\n---\n# Deploy checks\n"
     )
     exported_map = json.loads(committed["config-maps/runtime.json"])
     assert exported_map["title"] == "Runtime"
@@ -1416,6 +1425,47 @@ def test_account_resources_round_trip_through_a_git_repository(
         item["name"]
         for item in client.get("/api/v1/skills", headers=headers).json()["items"]
     ]
+
+    # Renaming a skill on the branch renames the one here. The id in the frontmatter is
+    # what says they are the same skill; matching on the name would have made a second
+    # copy and left the account holding both.
+    del committed["skills/deploy-checks.md"]
+    committed["skills/release-checks.md"] = (
+        f"---\nid: {skill_id}\nname: release-checks\n---\n# Release checks\n"
+    )
+    renamed = client.post(
+        "/api/v1/account/import", headers=headers, json={"branch": "skills/from-zidane"}
+    ).json()
+    assert renamed["counts"]["skills"] == {"created": 0, "updated": 2}
+    named = {
+        item["name"]: item["skill_id"]
+        for item in client.get("/api/v1/skills", headers=headers).json()["items"]
+    }
+    assert "deploy-checks" not in named
+    assert named["release-checks"] == skill_id
+
+    # A file with no id of its own still matches by name, and is given one on the way in.
+    committed["skills/incident.md"] = "---\nname: incident\n---\n# Incident v2\n"
+    client.post(
+        "/api/v1/account/import", headers=headers, json={"branch": "skills/from-zidane"}
+    )
+    incident = client.get(f"/api/v1/skills/{named['incident']}", headers=headers).json()
+    assert incident["content"] == (
+        f"---\nid: {named['incident']}\nname: incident\n---\n# Incident v2\n"
+    )
+
+    # A branch that would merge two skills into one is reported, not applied.
+    committed["skills/release-checks.md"] = (
+        f"---\nid: {skill_id}\nname: incident\n---\n# Clashing\n"
+    )
+    clashing = client.post(
+        "/api/v1/account/import", headers=headers, json={"branch": "skills/from-zidane"}
+    ).json()
+    assert [item for item in clashing["items"] if item["outcome"] == "conflict"]
+    assert (
+        client.get(f"/api/v1/skills/{skill_id}", headers=headers).json()["name"]
+        == "release-checks"
+    )
 
 
 def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
