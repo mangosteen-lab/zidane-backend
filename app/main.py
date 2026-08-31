@@ -2184,6 +2184,31 @@ async def list_crontab(agent_id: str, p: Principal = Depends(principal)):
     return await agent_storage_request(agent_id, p, "cron.list", min_version=4)
 
 
+@app.get("/api/v1/agents/{agent_id}/follow-ups")
+async def list_follow_ups(agent_id: str, p: Principal = Depends(principal)):
+    """The conversations this agent has promised to come back to.
+
+    Agent-owned like the crontab: the wakes live on the agent, which is the only thing
+    that knows what it undertook to watch. Relayed so a console can say that a
+    conversation is being watched, and when it will next be looked at — a promise nobody
+    can see is one nobody can rely on.
+    """
+    return await agent_storage_request(agent_id, p, "follow-up.list", min_version=6)
+
+
+@app.delete("/api/v1/agents/{agent_id}/follow-ups/{conversation_id}")
+async def cancel_follow_up(
+    agent_id: str, conversation_id: str, p: Principal = Depends(principal)
+):
+    return await agent_storage_request(
+        agent_id,
+        p,
+        "follow-up.cancel",
+        min_version=6,
+        conversation_id=conversation_id,
+    )
+
+
 @app.post("/api/v1/agents/{agent_id}/crontab", status_code=201)
 async def create_crontab_task(
     agent_id: str, body: CronTaskWrite, p: Principal = Depends(principal)
