@@ -1255,6 +1255,145 @@ async def open_thread(message_id: str, p: Principal = Depends(principal)):
     return thread_payload(row)
 
 
+def topic_title(text: str) -> str:
+    """What a conversation is called: its opening line, as the message shows it."""
+    return text.strip().splitlines()[0][:80] if text.strip() else "Conversation"
+
+
+async def start_topic(
+    scope: dict[str, Any], user_id: str, text: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Open a conversation: a message on the main stream, and a thread hanging off it.
+
+    A topic is a thread from its first word, which is the point — the agent keys its Pi
+    session on the thread id, so the opening exchange and every reply after it share one
+    session. Starting on the main stream and threading later would split them: the reply
+    would land in a session that never saw the question.
+    """
+    timestamp = now()
+    message = {
+        "id": ident(),
+        "room_id": scope.get("room_id"),
+        "agent_id": scope.get("agent_id"),
+        "thread_id": None,
+        "author_type": "user",
+        "author_id": user_id,
+        "text": text,
+        "created": timestamp,
+    }
+    thread = {
+        "id": ident(),
+        "user_id": user_id,
+        "agent_id": scope.get("agent_id"),
+        "room_id": scope.get("room_id"),
+        "parent_message_id": message["id"],
+        "title": topic_title(text),
+        "status": "live",
+        "reply_count": 0,
+        "created": timestamp,
+        "last_activity": timestamp,
+    }
+    await store.insert("messages", message)
+    await store.insert("threads", thread)
+    return message, thread
+
+
+async def drop_topic(message: dict[str, Any], thread: dict[str, Any]) -> None:
+    """Undo an unstarted conversation, so a refusal leaves no empty topic behind."""
+    await store.delete("threads", thread["id"])
+    await store.delete("messages", message["id"])
+
+
+@app.post("/api/v1/agents/{agent_id}/topics", status_code=201)
+async def open_agent_topic(
+    agent_id: str, body: Prompt, p: Principal = Depends(principal)
+):
+    """Start a conversation with an agent, as a thread of its own.
+
+    The reply and every message after it stay inside it, so one topic is one Pi session
+    and the stream stays a list of what has been talked about rather than one endless
+    transcript.
+    """
+    agent = await store.find_one("agents", {"id": agent_id})
+    if not agent:
+        fail(404, "agent.not_found", "agent not found")
+    owner(agent["user_id"], p)
+    profile_id = await prompt_profile_id(agent, body.profile_id)
+    message, thread = await start_topic({"agent_id": agent_id}, p.user_id, body.text)
+    delivery_id = ident()
+    await store.insert(
+        "prompt_deliveries",
+        {
+            "id": delivery_id,
+            "user_id": p.user_id,
+            "agent_id": agent_id,
+            "thread_id": thread["id"],
+            "text": body.text,
+            "profile_id": profile_id,
+            "status": "sent",
+            "created": message["created"],
+        },
+    )
+    if not await send_thread_prompt(
+        agent, thread, thread["id"], delivery_id, body.text, profile_id
+    ):
+        await store.delete("prompt_deliveries", delivery_id)
+        await drop_topic(message, thread)
+        fail(409, "agent.offline", "agent is not connected")
+    await store.insert(
+        "agent_events",
+        {
+            "id": ident(),
+            "agent_id": agent_id,
+            "event": {
+                "type": "PROMPT_SENT",
+                "delivery_id": delivery_id,
+                "conversation_id": thread["id"],
+                "text": body.text,
+            },
+            "created": message["created"],
+            "expires_at": retention_expiry(),
+        },
+    )
+    await sweep_threads(agent)
+    return {
+        **thread_payload(thread),
+        "reply_count": 0,
+        "message_id": message["id"],
+        "delivery_id": delivery_id,
+        "conversation_id": thread["id"],
+    }
+
+
+@app.post("/api/v1/rooms/{room_id}/topics", status_code=201)
+async def open_room_topic(
+    room_id: str, body: RoomMessage, p: Principal = Depends(principal)
+):
+    """Start a room conversation. Dispatch is by mention, exactly as in the room itself."""
+    room = await store.find_one("rooms", {"id": room_id})
+    if not room:
+        fail(404, "room.not_found", "room not found")
+    owner(room["user_id"], p)
+    message, thread = await start_topic({"room_id": room_id}, p.user_id, body.text)
+    agents = await store.find_many("agents", {"user_id": p.user_id})
+    sent = await dispatch_group_message(
+        room,
+        body.text,
+        ident(),
+        mentioned_agents(body.text, agents),
+        hop=0,
+        visited=[],
+        source_agent_id=None,
+        thread_id=thread["id"],
+    )
+    return {
+        **thread_payload(thread),
+        "reply_count": 0,
+        "message_id": message["id"],
+        "deliveries": sent,
+    }
+
+
 @app.get("/api/v1/agents/{agent_id}/messages")
 async def agent_messages(agent_id: str, p: Principal = Depends(principal)):
     """The direct-message stream: top-level messages only; threads hang off them."""

@@ -1837,6 +1837,102 @@ def test_a_thread_on_an_agent_message_replies_to_that_agent(client) -> None:
         assert listed["working"] is False
 
 
+def test_a_topic_is_a_thread_from_its_first_message(client) -> None:
+    """Starting a conversation opens a thread, so the whole exchange is one session."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "topic@example.test", "password": "topic-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "topic"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-topic",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        agent_id = client.get("/api/v1/agents", headers=headers).json()["items"][0][
+            "agent_id"
+        ]
+
+        opened = client.post(
+            f"/api/v1/agents/{agent_id}/topics",
+            headers=headers,
+            json={"text": "look at the flaky search test\nit fails on CI only"},
+        )
+        assert opened.status_code == 201
+        topic = opened.json()
+        # The conversation the agent is given is the thread, not the agent's own stream.
+        assert topic["conversation_id"] == topic["thread_id"]
+        assert topic["title"] == "look at the flaky search test"
+        prompt = agent_receive_type(ws, "PROMPT")
+        assert prompt["conversation_id"] == topic["thread_id"]
+
+        # The opening message is the topic on the main stream; the exchange is inside it.
+        stream = client.get(
+            f"/api/v1/agents/{agent_id}/messages", headers=headers
+        ).json()["items"]
+        assert [item["message_id"] for item in stream] == [topic["message_id"]]
+        assert stream[0]["thread"]["thread_id"] == topic["thread_id"]
+
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "completed",
+                "final_text": "It races on the index refresh.",
+            }
+        )
+        for _ in range(40):
+            inside = client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()
+            if inside["items"]:
+                break
+            time.sleep(0.05)
+        # The answer is in the thread, and the main stream still holds one message.
+        assert [item["text"] for item in inside["items"]] == [
+            "It races on the index refresh."
+        ]
+        assert inside["parent"]["text"].startswith("look at the flaky search test")
+        assert (
+            len(
+                client.get(
+                    f"/api/v1/agents/{agent_id}/messages", headers=headers
+                ).json()["items"]
+            )
+            == 1
+        )
+
+        # A room topic is the same idea, dispatched by mention.
+        room_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0][
+            "room_id"
+        ]
+        room_topic = client.post(
+            f"/api/v1/rooms/{room_id}/topics",
+            headers=headers,
+            json={"text": "@worker-topic release checklist"},
+        )
+        assert room_topic.status_code == 201
+        assert room_topic.json()["deliveries"] == [agent_id]
+        assert (
+            agent_receive_type(ws, "PROMPT")["conversation_id"]
+            == room_topic.json()["thread_id"]
+        )
+
+
 def test_scheduled_tasks_relay_to_the_agent_and_need_a_current_one(client) -> None:
     """Crontab is agent-owned: the control plane relays, it never stores or schedules.
 
