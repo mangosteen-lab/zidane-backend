@@ -1601,7 +1601,15 @@ def test_threads_queue_when_busy_and_compact_when_there_are_too_many(client) -> 
         "/api/v1/agent-keys", headers=headers, json={"name": "threads"}
     ).json()["api_key"]
 
-    def finish(ws, delivery_id, conversation_id, text):
+    def stream_of(agent_id):
+        return [
+            item["text"]
+            for item in client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+        ]
+
+    def finish(ws, delivery_id, conversation_id, text, *, agent_id=None):
         ws.send_json(
             {
                 "type": "PROMPT_DONE",
@@ -1611,6 +1619,16 @@ def test_threads_queue_when_busy_and_compact_when_there_are_too_many(client) -> 
                 "final_text": text,
             }
         )
+        # A frame is handled asynchronously, so the reply is not recorded when this
+        # returns. Sending the next message before it lands is what used to interleave
+        # the two exchanges: the transcript is ordered by when each message was written.
+        if not agent_id:
+            return
+        for _ in range(40):
+            if text in stream_of(agent_id):
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"the reply {text!r} was never recorded")
 
     def say(agent_id, text, thread_id=None):
         body = {"text": text}
@@ -1637,18 +1655,14 @@ def test_threads_queue_when_busy_and_compact_when_there_are_too_many(client) -> 
         # Two top-level messages, each of which can carry a thread.
         first = say(agent_id, "one")
         assert agent_receive_type(ws, "PROMPT")["conversation_id"] == agent_id
-        finish(ws, first["delivery_id"], agent_id, "done one")
+        finish(ws, first["delivery_id"], agent_id, "done one", agent_id=agent_id)
         second = say(agent_id, "two")
         assert agent_receive_type(ws, "PROMPT")["conversation_id"] == agent_id
-        finish(ws, second["delivery_id"], agent_id, "done two")
+        finish(ws, second["delivery_id"], agent_id, "done two", agent_id=agent_id)
 
-        for _ in range(40):
-            stream = client.get(
-                f"/api/v1/agents/{agent_id}/messages", headers=headers
-            ).json()["items"]
-            if len(stream) == 4:
-                break
-            time.sleep(0.05)
+        stream = client.get(
+            f"/api/v1/agents/{agent_id}/messages", headers=headers
+        ).json()["items"]
         assert [item["text"] for item in stream] == [
             "one",
             "done one",
@@ -1930,6 +1944,89 @@ def test_a_topic_is_a_thread_from_its_first_message(client) -> None:
         assert (
             agent_receive_type(ws, "PROMPT")["conversation_id"]
             == room_topic.json()["thread_id"]
+        )
+
+
+def test_an_agent_may_speak_again_in_a_conversation_nobody_prompted(client) -> None:
+    """What a follow-up depends on: a reply is recorded from its conversation id alone.
+
+    An agent that comes back to a conversation on its own — a check it asked to be woken
+    for — has no delivery behind it, because nobody typed anything. The reply still has
+    to land in that thread, or the person waiting in it never learns the answer.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "wake@example.test", "password": "wake-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "wake"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-wake",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        agent_id = client.get("/api/v1/agents", headers=headers).json()["items"][0][
+            "agent_id"
+        ]
+        topic = client.post(
+            f"/api/v1/agents/{agent_id}/topics",
+            headers=headers,
+            json={"text": "kick off the release build and tell me how it goes"},
+        ).json()
+        started = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": started["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "completed",
+                "final_text": "Started build 42. I will check back in ten minutes.",
+            }
+        )
+
+        # Ten minutes later the agent wakes itself: no delivery, nobody asked.
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": "a-delivery-that-never-existed",
+                "conversation_id": topic["thread_id"],
+                "status": "completed",
+                "final_text": "Build 42 passed.",
+            }
+        )
+        for _ in range(40):
+            inside = client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()
+            if len(inside["items"]) > 1:
+                break
+            time.sleep(0.05)
+        assert [item["text"] for item in inside["items"]] == [
+            "Started build 42. I will check back in ten minutes.",
+            "Build 42 passed.",
+        ]
+        assert all(item["author_type"] == "agent" for item in inside["items"])
+        # It is a reply in that conversation, not a new one: the stream still holds the
+        # single message the topic was opened with.
+        assert (
+            len(
+                client.get(
+                    f"/api/v1/agents/{agent_id}/messages", headers=headers
+                ).json()["items"]
+            )
+            == 1
         )
 
 
