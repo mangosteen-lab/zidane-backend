@@ -153,6 +153,36 @@ class MongoStore:
             cursor = cursor.limit(limit)
         return [_public(item) async for item in cursor]
 
+    async def group_count(
+        self, collection: str, query: dict[str, Any], field: str
+    ) -> dict[str, int]:
+        """How many documents match, per distinct value of `field`.
+
+        One round trip for a whole rail of counters: asking per conversation would be a
+        query per room and per agent on every poll.
+        """
+        pipeline = [
+            {"$match": query},
+            {"$group": {"_id": f"${field}", "count": {"$sum": 1}}},
+        ]
+        cursor = await self.db[collection].aggregate(pipeline)
+        return {row["_id"]: int(row["count"]) async for row in cursor if row["_id"]}
+
+    async def group_max(
+        self, collection: str, query: dict[str, Any], field: str, value: str
+    ) -> dict[str, float]:
+        """The largest `value` per distinct `field`, in one round trip."""
+        pipeline = [
+            {"$match": query},
+            {"$group": {"_id": f"${field}", "newest": {"$max": f"${value}"}}},
+        ]
+        cursor = await self.db[collection].aggregate(pipeline)
+        return {
+            row["_id"]: float(row["newest"])
+            async for row in cursor
+            if row["_id"] and row["newest"] is not None
+        }
+
     async def insert(self, collection: str, document: dict[str, Any]) -> dict[str, Any]:
         payload = dict(document)
         payload["_id"] = payload.pop("id")

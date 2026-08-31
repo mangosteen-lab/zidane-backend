@@ -2132,3 +2132,209 @@ def test_publishing_an_agent_skill_creates_or_updates_the_account_copy(client) -
             refused = clashing.result(timeout=2)
         assert refused.status_code == 409
         assert refused.json()["detail"]["error"]["code"] == "skill.duplicate_name"
+
+
+def test_scheduled_run_reports_itself_as_a_resumable_thread(client) -> None:
+    """A finished cron run becomes a direct message, a thread, and a session to resume."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "cronreport@example.test", "password": "cron-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "cron-report"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-cron-report",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        conversation = "cron-task-1-9fdf94c3"
+        ws.send_json(
+            {
+                "type": "TASK_REPORT",
+                "task_id": "task-1",
+                "name": "Nightly CVE sweep",
+                "conversation_id": conversation,
+                "status": "success",
+                "started_at": 1,
+                "finished_at": 2,
+                "duration_ms": 69_000,
+                "prompt": "You are running a scheduled task. Sweep the advisories.",
+                "output": "Swept 3 advisories, nothing new.",
+                "error": "",
+            }
+        )
+
+        for _ in range(40):
+            stream = client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+            if stream:
+                break
+            time.sleep(0.05)
+        # The run is announced on the agent's own direct stream, by the agent.
+        assert len(stream) == 1
+        assert stream[0]["author_type"] == "agent"
+        # It says what it is, so the browser renders it as an event rather than prose.
+        assert stream[0]["kind"] == "task_report"
+        assert stream[0]["outcome"] == "success"
+        assert stream[0]["subject"] == "Nightly CVE sweep"
+        assert stream[0]["duration"] == "1m 9s"
+        assert "Nightly CVE sweep" in stream[0]["text"]
+        assert "completed in 1m 9s" in stream[0]["text"]
+        assert "Swept 3 advisories" in stream[0]["text"]
+
+        # The thread hanging off it holds the run's two turns, in order.
+        thread = stream[0]["thread"]
+        assert thread["thread_id"] == conversation
+        assert thread["title"] == "Nightly CVE sweep"
+        view = client.get(
+            f"/api/v1/threads/{conversation}/messages", headers=headers
+        ).json()
+        assert [item["author_type"] for item in view["items"]] == ["user", "agent"]
+        # A written message carries no kind; only the control plane's own does.
+        assert [item["kind"] for item in view["items"]] == [None, None]
+        assert view["items"][0]["text"].endswith("Sweep the advisories.")
+        assert view["items"][1]["text"] == "Swept 3 advisories, nothing new."
+
+        # Replying there resumes the very session the task ran in: the thread's id is
+        # the conversation id, so the agent reopens that workspace rather than a new one.
+        client.post(
+            f"/api/v1/agents/{agent_id}/prompts",
+            headers=headers,
+            json={"text": "what did you skip?", "thread_id": conversation},
+        )
+        resumed = agent_receive_type(ws, "PROMPT")
+        assert resumed["conversation_id"] == conversation
+        assert resumed["text"] == "what did you skip?"
+
+        # A redelivered report after a reconnect must not open a second thread.
+        ws.send_json(
+            {
+                "type": "TASK_REPORT",
+                "task_id": "task-1",
+                "name": "Nightly CVE sweep",
+                "conversation_id": conversation,
+                "status": "success",
+                "duration_ms": 69_000,
+                "prompt": "again",
+                "output": "again",
+            }
+        )
+        # A failure reports itself too, with its error as the report.
+        ws.send_json(
+            {
+                "type": "TASK_REPORT",
+                "task_id": "task-2",
+                "name": "Index rebuild",
+                "conversation_id": "cron-task-2-11112222",
+                "status": "error",
+                "duration_ms": 4_100,
+                "prompt": "Rebuild the index.",
+                "error": "Error: shard 3 unreachable",
+            }
+        )
+        for _ in range(40):
+            stream = client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+            if len(stream) > 1:
+                break
+            time.sleep(0.05)
+        assert len(stream) == 2
+        assert "“Index rebuild” failed in 4.1s" in stream[1]["text"]
+        assert "shard 3 unreachable" in stream[1]["text"]
+
+
+def test_chat_activity_counts_what_the_account_did_not_write(client) -> None:
+    """The rail's unread badges: a running total per conversation, and when it last moved."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "unread@example.test", "password": "unread-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "unread"}
+    ).json()["api_key"]
+    room_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0]["room_id"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-unread",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        # Nothing said yet: every conversation is listed, at zero.
+        activity = client.get("/api/v1/chat/activity", headers=headers).json()
+        assert [item["room_id"] for item in activity["rooms"]] == [room_id]
+        assert activity["rooms"][0] == {
+            "room_id": room_id,
+            "messages": 0,
+            "last_message_at": None,
+        }
+        assert activity["agents"] == [
+            {"agent_id": agent_id, "messages": 0, "last_message_at": None}
+        ]
+
+        # What the account writes is never unread to it.
+        client.post(
+            f"/api/v1/agents/{agent_id}/prompts",
+            headers=headers,
+            json={"text": "how are the builds?"},
+        )
+        delivery = agent_receive_type(ws, "PROMPT")
+        assert (
+            client.get("/api/v1/chat/activity", headers=headers).json()["agents"][0][
+                "messages"
+            ]
+            == 0
+        )
+
+        # The agent's reply is.
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": delivery["delivery_id"],
+                "conversation_id": agent_id,
+                "status": "completed",
+                "final_text": "all green",
+            }
+        )
+        for _ in range(40):
+            direct = client.get("/api/v1/chat/activity", headers=headers).json()[
+                "agents"
+            ][0]
+            if direct["messages"]:
+                break
+            time.sleep(0.05)
+        assert direct["messages"] == 1
+        assert direct["last_message_at"] > 0
+
+        # Counts are per conversation: a direct reply is not room activity.
+        assert (
+            client.get("/api/v1/chat/activity", headers=headers).json()["rooms"][0][
+                "messages"
+            ]
+            == 0
+        )

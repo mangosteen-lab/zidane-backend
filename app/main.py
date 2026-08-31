@@ -1198,6 +1198,12 @@ async def message_payloads(
             "author_id": row["author_id"],
             "text": row["text"],
             "created": row["created"],
+            # Present only on a message the control plane generated, never on a written
+            # one, so a reader can tell an event from something somebody said.
+            "kind": row.get("kind"),
+            "outcome": row.get("outcome"),
+            "subject": row.get("subject"),
+            "duration": row.get("duration"),
             "thread": thread_payload(threads[row["id"]])
             | {"reply_count": threads[row["id"]].get("reply_count", 0)}
             if row["id"] in threads
@@ -1485,6 +1491,120 @@ async def sweep_threads(agent: dict[str, Any]) -> None:
     eligible = [thread for thread in live if thread["id"] not in busy]
     for thread in eligible[: max(0, len(live) - limit)]:
         await plane.send(agent["id"], "COMPACT_THREAD", conversation_id=thread["id"])
+
+
+# A scheduled run's report: the message announcing it, and the two turns the session had.
+TASK_REPORT_LIMIT = 20_000
+TASK_HEADLINE_LIMIT = 2_000
+
+
+def spoken_duration(ms: Any) -> str:
+    """`1m 9s`, `4.1s`, or nothing at all when the agent did not say."""
+    try:
+        value = int(ms)
+    except (TypeError, ValueError):
+        return ""
+    if value < 0:
+        return ""
+    if value < 60_000:
+        return f"{value / 1000:.1f}s"
+    return f"{value // 60_000}m {round((value % 60_000) / 1000)}s"
+
+
+async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
+    """Turn a finished scheduled run into a direct message with a resumable thread.
+
+    The agent owns its schedule and the control plane stores none of it, so this is the
+    one moment a scheduled run becomes visible to a person: the agent says what happened
+    on its direct stream, and hands over the conversation id the run used. That id *is*
+    the thread id, which is what lets a reply land in the session the task actually ran
+    in — with its history and its workspace — rather than in a fresh one.
+
+    The prompt is recorded as the user turn because that is the turn it occupied in the
+    session: a schedule is a standing instruction, and a reply continues from it.
+    """
+    agent = await store.find_one("agents", {"id": agent_id})
+    conversation = str(message.get("conversation_id", ""))[:200]
+    if not agent or not conversation:
+        return
+    # Idempotent: a report redelivered after a reconnect must not open a second thread.
+    if await store.find_one("threads", {"id": conversation}):
+        return
+    name = str(message.get("name") or "Scheduled task")[:120]
+    failed = message.get("status") != "success"
+    detail = str((message.get("error") if failed else message.get("output")) or "")
+    report = detail[:TASK_REPORT_LIMIT] or (
+        "The run failed without saying why."
+        if failed
+        else "The run finished without writing a report."
+    )
+    spoken = spoken_duration(message.get("duration_ms"))
+    headline = (
+        f"Scheduled task “{name}” {'failed' if failed else 'completed'}"
+        f"{f' in {spoken}' if spoken else ''}."
+    )
+    excerpt = report[:TASK_HEADLINE_LIMIT]
+    if len(report) > len(excerpt):
+        excerpt += "\n\n… the full report is in the thread."
+    timestamp = now()
+    parent_id = ident()
+    await store.insert(
+        "messages",
+        {
+            "id": parent_id,
+            "agent_id": agent_id,
+            "room_id": None,
+            "thread_id": None,
+            "author_type": "agent",
+            "author_id": agent_id,
+            "text": f"{headline}\n\n{excerpt}",
+            # A run's report is not conversation, and a reader should not have to work
+            # that out from its prose. Additive: an ordinary message carries no kind.
+            "kind": "task_report",
+            "outcome": "error" if failed else "success",
+            "subject": name,
+            "duration": spoken,
+            "created": timestamp,
+        },
+    )
+    await store.insert(
+        "threads",
+        {
+            "id": conversation,
+            "user_id": agent["user_id"],
+            "agent_id": agent_id,
+            "room_id": None,
+            "parent_message_id": parent_id,
+            "title": name,
+            "status": "live",
+            "reply_count": 2,
+            "created": timestamp,
+            "last_activity": timestamp,
+        },
+    )
+    for author_type, author_id, text in (
+        ("user", agent["user_id"], str(message.get("prompt", ""))[:TASK_REPORT_LIMIT]),
+        ("agent", agent_id, report),
+    ):
+        if not text:
+            continue
+        timestamp += 0.001
+        await store.insert(
+            "messages",
+            {
+                "id": ident(),
+                "agent_id": agent_id,
+                "room_id": None,
+                "thread_id": conversation,
+                "author_type": author_type,
+                "author_id": author_id,
+                "text": text,
+                "created": timestamp,
+            },
+        )
+    # A cron thread is a thread like any other: it counts against the agent's live
+    # threads and is compacted in its turn, which is what bounds the workspaces it keeps.
+    await sweep_threads(agent)
 
 
 @app.post("/api/v1/agents/{agent_id}/prompts", status_code=202)
@@ -2722,6 +2842,52 @@ async def list_rooms(p: Principal = Depends(principal)):
     }
 
 
+@app.get("/api/v1/chat/activity")
+async def chat_activity(p: Principal = Depends(principal)):
+    """How much each conversation has been said in, and when it last was.
+
+    The browser cannot work out what is unread on a conversation it is not looking at
+    without polling every one of them, so this answers for the whole rail in two queries.
+    It reports a *running total* of messages the account did not write rather than a
+    count since some timestamp: the browser remembers the total it had seen when it last
+    read a conversation, and the difference is what is new. Two integers cannot disagree
+    about a clock the way two timestamps can.
+
+    Read-only and derived — nothing here is stored, and read state stays in the browser.
+    """
+    rooms = await store.find_many("rooms", {"user_id": p.user_id})
+    agents = await store.find_many("agents", {"user_id": p.user_id})
+    room_ids = [room["id"] for room in rooms]
+    agent_ids = [agent["id"] for agent in agents]
+    incoming = {"author_type": {"$ne": "user"}}
+    room_query = {"room_id": {"$in": room_ids}, **incoming}
+    agent_query = {"agent_id": {"$in": agent_ids}, **incoming}
+    room_counts, room_newest, agent_counts, agent_newest = (
+        await store.group_count("messages", room_query, "room_id"),
+        await store.group_max("messages", room_query, "room_id", "created"),
+        await store.group_count("messages", agent_query, "agent_id"),
+        await store.group_max("messages", agent_query, "agent_id", "created"),
+    )
+    return {
+        "rooms": [
+            {
+                "room_id": room_id,
+                "messages": room_counts.get(room_id, 0),
+                "last_message_at": room_newest.get(room_id),
+            }
+            for room_id in room_ids
+        ],
+        "agents": [
+            {
+                "agent_id": agent_id,
+                "messages": agent_counts.get(agent_id, 0),
+                "last_message_at": agent_newest.get(agent_id),
+            }
+            for agent_id in agent_ids
+        ],
+    }
+
+
 @app.post("/api/v1/rooms", status_code=201)
 async def create_room(body: RoomCreate, p: Principal = Depends(principal)):
     room_id = ident()
@@ -3683,6 +3849,7 @@ async def agent_socket(ws: WebSocket):
                 "THREAD_COMPACTED",
                 "THREAD_COMPACT_FAILED",
                 "THREAD_DELETED",
+                "TASK_REPORT",
                 "AGENT_INFO_APPLIED",
                 "AGENT_INFO_REJECTED",
             }:
@@ -3814,6 +3981,8 @@ async def agent_socket(ws: WebSocket):
                     await store.update(
                         "agents", agent_id, {"applied": message.get("revision", "")}
                     )
+                if kind == "TASK_REPORT":
+                    await record_task_report(agent_id, message)
                 if kind == "THREAD_COMPACTED":
                     thread_row = await store.find_one(
                         "threads", {"id": message.get("conversation_id", "")}
