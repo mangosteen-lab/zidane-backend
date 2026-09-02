@@ -39,6 +39,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 
 from app import skill_repository
 from app.storage import MongoStore
@@ -376,7 +377,17 @@ app.add_middleware(
 )
 # JSON compresses to roughly a tenth of itself, and the console polls: a transcript, an
 # event feed or a model catalog is worth the compression before it is worth the wire.
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+# `application/x-tar` is what a `.tar.gz` archive is served as, and gzipping a gzip costs
+# CPU on both ends to make the file slightly larger. Setting the minimum to 0 turns
+# compression off entirely, which is the lever to pull if something between the console
+# and here mishandles a compressed response.
+GZIP_MIN_BYTES = int(os.getenv("ZIDANE_GZIP_MIN_BYTES", "1024"))
+if GZIP_MIN_BYTES > 0:
+    app.add_middleware(
+        GZipMiddleware,
+        minimum_size=GZIP_MIN_BYTES,
+        exclude_content_types=(*DEFAULT_EXCLUDED_CONTENT_TYPES, "application/x-tar"),
+    )
 
 
 @app.middleware("http")
