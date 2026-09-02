@@ -57,6 +57,7 @@ class MongoStore:
             [("expires_at", ASCENDING)], expireAfterSeconds=0
         )
         await self.db.agent_keys.create_index([("digest", ASCENDING)], unique=True)
+        await self.db.agent_keys.create_index([("user_id", ASCENDING)])
         await self.db.agent_sessions.create_index([("digest", ASCENDING)], unique=True)
         await self.db.agent_sessions.create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0
@@ -94,6 +95,7 @@ class MongoStore:
         await self.db.knowledge.create_index([("user_id", ASCENDING)])
         await self.db.knowledge.create_index([("parent_id", ASCENDING)])
         await self.db.knowledge_assets.create_index([("knowledge_id", ASCENDING)])
+        await self.db.knowledge_assets.create_index([("user_id", ASCENDING)])
         await self.db.threads.create_index(
             [("agent_id", ASCENDING), ("last_activity", DESCENDING)]
         )
@@ -111,6 +113,15 @@ class MongoStore:
         )
         await self.db.agent_events.create_index(
             [("agent_id", ASCENDING), ("created", ASCENDING)]
+        )
+        # A live conversation polls its own events out of a feed that holds every other
+        # conversation's too; without this the tail of one is a scan of them all.
+        await self.db.agent_events.create_index(
+            [
+                ("agent_id", ASCENDING),
+                ("event.conversation_id", ASCENDING),
+                ("created", DESCENDING),
+            ]
         )
         await self.db.agent_events.create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0
@@ -144,9 +155,20 @@ class MongoStore:
         *,
         sort: list[tuple[str, int]] | None = None,
         limit: int = 0,
+        fields: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Documents matching `query`.
+
+        `fields` names the only ones to read. A row can carry a base64 image or a whole
+        skill, and a listing that needs a name should not drag that across the wire.
+        """
         query = {("_id" if key == "id" else key): value for key, value in query.items()}
-        cursor = self.db[collection].find(query)
+        projection = (
+            {("_id" if name == "id" else name): 1 for name in fields}
+            if fields
+            else None
+        )
+        cursor = self.db[collection].find(query, projection)
         if sort:
             cursor = cursor.sort(sort)
         if limit:

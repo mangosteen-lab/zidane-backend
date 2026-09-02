@@ -239,7 +239,13 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
         agents = client.get("/api/v1/agents", headers=headers).json()["items"]
         assert agents[0]["agent_id"] == agent_id
         assert agents[0]["capabilities"]["pi"] is True
-        assert len(agents[0]["capabilities"]["model_catalog"]) == 2
+        # The advertised catalog is the bulk of an agent document and is only read on
+        # the agent's own page, so the fleet list — which a console polls — leaves it
+        # out and the single agent carries it.
+        assert "model_catalog" not in agents[0]["capabilities"]
+        assert agents[0]["capabilities"]["agent_storage"]["version"] == 3
+        one = client.get(f"/api/v1/agents/{agent_id}", headers=headers).json()
+        assert len(one["capabilities"]["model_catalog"]) == 2
 
         ws.send_json(
             {
@@ -578,6 +584,19 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
             )
             == 1
         )
+        # A conversation can ask for its own events alone: the feed holds every
+        # conversation the agent has had, and a console watching one reply arrive
+        # should not be handed the rest.
+        conversation_id = prompted.json()["conversation_id"]
+        mine = client.get(
+            f"/api/v1/agents/{agent_id}/events?conversation_id={conversation_id}",
+            headers=headers,
+        ).json()["items"]
+        assert mine and all(item["conversation_id"] == conversation_id for item in mine)
+        assert not client.get(
+            f"/api/v1/agents/{agent_id}/events?conversation_id=nobody",
+            headers=headers,
+        ).json()["items"]
 
         # Direct chat continues one Pi conversation, so the agent keeps its session and
         # workspace between messages instead of starting over on every prompt.

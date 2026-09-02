@@ -36,6 +36,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -373,6 +374,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# JSON compresses to roughly a tenth of itself, and the console polls: a transcript, an
+# event feed or a model catalog is worth the compression before it is worth the wire.
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 @app.middleware("http")
@@ -912,25 +916,74 @@ async def issue_agent_session(
     return raw, expires
 
 
-async def agent_payload(row: dict[str, Any]) -> dict[str, Any]:
-    data = dict(row)
-    data["agent_id"] = data.pop("id")
-    data["agent_version"] = data.pop("version")
-    data["capabilities"] = data.get("capabilities") or {}
-    data["online"] = data["agent_id"] in plane.connections or bool(
-        await store.redis.exists(plane.presence_key(data["agent_id"]))
-    )
+async def working_agent_ids(agent_ids: list[str]) -> set[str]:
+    """Which of these agents have a delivery out, in two queries rather than two per agent.
+
+    A fleet is listed on a timer, so what this costs is paid every few seconds by every
+    console that is open. `$in` over the same index answers for all of them at once.
+    """
+    if not agent_ids:
+        return set()
     cutoff = now() - WORKING_TTL_SECONDS
-    working = [
-        item
+    return {
+        item["agent_id"]
         for collection in ("prompt_deliveries", "chat_deliveries")
         for item in await store.find_many(
-            collection, {"agent_id": data["agent_id"], "status": "sent"}, limit=50
+            collection,
+            {"agent_id": {"$in": agent_ids}, "status": "sent"},
+            limit=50 * len(agent_ids),
         )
         # A delivery is also what is left behind by a disconnect, so bound it.
         if item["created"] > cutoff
-    ]
-    data["working"] = data["online"] and bool(working)
+    }
+
+
+async def online_agent_ids(agent_ids: list[str]) -> set[str]:
+    """Presence for a whole list, in one round trip to Redis instead of one each."""
+    if not agent_ids:
+        return set()
+    held = {agent_id for agent_id in agent_ids if agent_id in plane.connections}
+    pending = [agent_id for agent_id in agent_ids if agent_id not in held]
+    if pending:
+        pipeline = store.redis.pipeline()
+        for agent_id in pending:
+            pipeline.exists(plane.presence_key(agent_id))
+        held.update(
+            agent_id
+            for agent_id, present in zip(pending, await pipeline.execute())
+            if present
+        )
+    return held
+
+
+async def agent_payload(
+    row: dict[str, Any],
+    *,
+    online: set[str] | None = None,
+    working: set[str] | None = None,
+    brief: bool = False,
+) -> dict[str, Any]:
+    """One agent as the console reads it.
+
+    `brief` drops the advertised model catalog, which is ~95% of the document and is only
+    ever read on the agent's own page: a fleet list carries dozens of copies of it
+    otherwise, on a timer, to draw a name and a status dot.
+    """
+    data = dict(row)
+    agent_id = data["agent_id"] = data.pop("id")
+    data["agent_version"] = data.pop("version")
+    capabilities = data.get("capabilities") or {}
+    if brief and "model_catalog" in capabilities:
+        capabilities = {
+            key: value for key, value in capabilities.items() if key != "model_catalog"
+        }
+    data["capabilities"] = capabilities
+    if online is None:
+        online = await online_agent_ids([agent_id])
+    if working is None:
+        working = await working_agent_ids([agent_id])
+    data["online"] = agent_id in online
+    data["working"] = data["online"] and agent_id in working
     return data
 
 
@@ -1096,7 +1149,16 @@ async def prompt_profile_id(agent: dict[str, Any], requested: str | None) -> str
 @app.get("/api/v1/agents")
 async def list_agents(p: Principal = Depends(principal)):
     rows = await store.find_many("agents", {"user_id": p.user_id}, sort=[("name", 1)])
-    return {"items": await asyncio.gather(*(agent_payload(row) for row in rows))}
+    ids = [row["id"] for row in rows]
+    online, working = await asyncio.gather(
+        online_agent_ids(ids), working_agent_ids(ids)
+    )
+    return {
+        "items": [
+            await agent_payload(row, online=online, working=working, brief=True)
+            for row in rows
+        ]
+    }
 
 
 @app.get("/api/v1/agents/{agent_id}")
@@ -1846,22 +1908,35 @@ async def cancel_prompt(
 async def agent_events(
     agent_id: str,
     delivery_id: str | None = None,
+    conversation_id: str | None = None,
     limit: int = 500,
     p: Principal = Depends(principal),
 ):
+    """The tail of an agent's event feed, oldest first.
+
+    Read newest-first with a limit and reversed, rather than read whole and sliced: this
+    is what a live conversation polls, and an agent's history outlives any one of them by
+    thousands of rows. `delivery_id` and `conversation_id` narrow it to one exchange or
+    one conversation, so a console watching a reply arrive is not handed the rest.
+    """
     agent = await store.find_one("agents", {"id": agent_id})
     if not agent:
         fail(404, "agent.not_found", "agent not found")
     owner(agent["user_id"], p)
-    events = []
-    for row in await store.find_many(
-        "agent_events", {"agent_id": agent_id}, sort=[("created", 1)]
-    ):
-        event = row["event"]
-        if delivery_id and event.get("delivery_id") != delivery_id:
-            continue
-        events.append({"created": row["created"], **event})
-    return {"items": events[-max(1, min(limit, 2_000)) :]}
+    query: dict[str, Any] = {"agent_id": agent_id}
+    if delivery_id:
+        query["event.delivery_id"] = delivery_id
+    if conversation_id:
+        query["event.conversation_id"] = conversation_id
+    rows = await store.find_many(
+        "agent_events",
+        query,
+        sort=[("created", -1)],
+        limit=max(1, min(limit, 2_000)),
+    )
+    return {
+        "items": [{"created": row["created"], **row["event"]} for row in reversed(rows)]
+    }
 
 
 @app.get("/api/v1/agents/{agent_id}/metrics")
@@ -2521,19 +2596,37 @@ async def knowledge_asset_names(article_id: str) -> list[str]:
     return sorted(
         row["name"]
         for row in await store.find_many(
-            "knowledge_assets", {"knowledge_id": article_id}
+            "knowledge_assets", {"knowledge_id": article_id}, fields=["name"]
         )
     )
 
 
 @app.get("/api/v1/knowledge")
 async def list_knowledge(p: Principal = Depends(principal)):
-    """The whole tree, flat. It is small, and the browser needs all of it to nest."""
+    """The whole tree, flat. It is small, and the browser needs all of it to nest.
+
+    Neither an article's body nor an image's bytes are read: the listing shows names, and
+    an asset is a base64 blob that would otherwise be loaded in full to be counted.
+    """
     rows = await store.find_many(
-        "knowledge", {"user_id": p.user_id}, sort=[("name", 1)]
+        "knowledge",
+        {"user_id": p.user_id},
+        sort=[("name", 1)],
+        fields=[
+            "id",
+            "parent_id",
+            "name",
+            "description",
+            "tags",
+            "visibility",
+            "agent_ids",
+            "updated",
+        ],
     )
     assets = {}
-    for row in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
+    for row in await store.find_many(
+        "knowledge_assets", {"user_id": p.user_id}, fields=["knowledge_id", "name"]
+    ):
         assets.setdefault(row["knowledge_id"], []).append(row["name"])
     return {
         "items": [
