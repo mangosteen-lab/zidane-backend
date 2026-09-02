@@ -16,6 +16,11 @@ from app.main import ControlPlane
 from app.storage import MongoStore
 from tests.conftest import TEST_DATABASE
 
+# The smallest real PNG there is, for the routes that will only take a real image.
+PNG_PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
 
 class FakeWebSocket:
     def __init__(self) -> None:
@@ -2549,4 +2554,135 @@ def test_chat_activity_counts_what_the_account_did_not_write(client) -> None:
                 "messages"
             ]
             == 0
+        )
+
+
+def test_an_agent_can_be_given_an_emoji_or_a_picture(client) -> None:
+    """An icon is a control-plane record: the agent is never told, and never carries it."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "icons@example.test", "password": "icons-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "icons"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-icons",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        # No icon to begin with, and the field is always present so a console can read it.
+        listed = client.get("/api/v1/agents", headers=headers).json()["items"][0]
+        assert listed["icon"] is None
+
+        emoji = client.put(
+            f"/api/v1/agents/{agent_id}/icon",
+            headers=headers,
+            json={"kind": "emoji", "emoji": "🦊"},
+        )
+        assert emoji.status_code == 200
+        assert emoji.json()["icon"] == {"kind": "emoji", "emoji": "🦊"}
+        assert client.get("/api/v1/agents", headers=headers).json()["items"][0][
+            "icon"
+        ] == {"kind": "emoji", "emoji": "🦊"}
+
+        # A picture replaces it. The listing carries what it is and which version, so a
+        # console knows when to re-read it — never the bytes, which are polled past.
+        png = base64.b64encode(PNG_PIXEL).decode()
+        set_image = client.put(
+            f"/api/v1/agents/{agent_id}/icon",
+            headers=headers,
+            json={"kind": "image", "media_type": "image/png", "data": png},
+        ).json()
+        assert set_image["icon"]["kind"] == "image"
+        assert set_image["icon"]["media_type"] == "image/png"
+        version = set_image["icon"]["version"]
+        assert version
+        listed = client.get("/api/v1/agents", headers=headers).json()["items"][0]
+        assert listed["icon"] == {
+            "kind": "image",
+            "media_type": "image/png",
+            "version": version,
+        }
+        assert "data" not in listed["icon"]
+
+        fetched = client.get(f"/api/v1/agents/{agent_id}/icon", headers=headers)
+        assert fetched.status_code == 200
+        assert fetched.content == PNG_PIXEL
+        assert fetched.headers["content-type"] == "image/png"
+        assert fetched.headers["etag"] == f'"{version}"'
+        # Asked for again with the tag it already has, it is answered with nothing.
+        assert (
+            client.get(
+                f"/api/v1/agents/{agent_id}/icon",
+                headers={**headers, "If-None-Match": f'"{version}"'},
+            ).status_code
+            == 304
+        )
+
+        # What is not an image, or claims to be an image it is not, is refused.
+        assert (
+            client.put(
+                f"/api/v1/agents/{agent_id}/icon",
+                headers=headers,
+                json={
+                    "kind": "image",
+                    "media_type": "image/png",
+                    "data": "bm90IGEgcG5n",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/v1/agents/{agent_id}/icon",
+                headers=headers,
+                json={"kind": "image", "media_type": "text/html", "data": png},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                f"/api/v1/agents/{agent_id}/icon",
+                headers=headers,
+                json={"kind": "emoji", "emoji": "  "},
+            ).status_code
+            == 400
+        )
+
+        # Another account cannot read the picture, and is told the agent does not exist.
+        stranger = {
+            "Authorization": "Bearer "
+            + client.post(
+                "/api/v1/auth/signup",
+                json={
+                    "email": "stranger-icons@example.test",
+                    "password": "stranger-1234",
+                },
+            ).json()["access_token"]
+        }
+        assert (
+            client.get(f"/api/v1/agents/{agent_id}/icon", headers=stranger).status_code
+            == 404
+        )
+
+        cleared = client.delete(
+            f"/api/v1/agents/{agent_id}/icon", headers=headers
+        ).json()
+        assert cleared["icon"] is None
+        assert (
+            client.get(f"/api/v1/agents/{agent_id}/icon", headers=headers).status_code
+            == 404
         )

@@ -37,7 +37,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 
@@ -466,6 +466,17 @@ class AgentUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str = Field(default="", max_length=2_000)
     capacity: int = Field(ge=1, le=1_000)
+
+
+class AgentIconUpdate(BaseModel):
+    """An emoji, or a small picture the browser has already cut down to a square."""
+
+    kind: str = Field(pattern="^(emoji|image)$")
+    emoji: str = Field(default="", max_length=16)
+    media_type: str = Field(default="", max_length=40)
+    # Base64, so a picture rides in on the same JSON channel as everything else rather
+    # than pulling multipart into a service that has no other use for it.
+    data: str = Field(default="", max_length=700_000)
 
 
 class Prompt(BaseModel):
@@ -927,6 +938,66 @@ async def issue_agent_session(
     return raw, expires
 
 
+ICON_MEDIA_TYPES = {
+    "image/png": b"\x89PNG\r\n\x1a\n",
+    "image/jpeg": b"\xff\xd8\xff",
+    "image/webp": b"RIFF",
+    "image/gif": b"GIF8",
+}
+MAX_ICON_BYTES = 512 * 1024
+
+
+def icon_payload(icon: Any) -> dict[str, Any] | None:
+    """What the console is told about an agent's icon — never the bytes.
+
+    An emoji is small enough to travel with every listing. A picture is not, so the row
+    carries only its media type and a version, and the browser fetches the bytes once
+    from `/agents/{id}/icon` and keeps them until that version changes. A fleet list is
+    polled every few seconds; it must not carry a portrait per agent.
+    """
+    if not isinstance(icon, dict):
+        return None
+    if icon.get("kind") == "emoji" and icon.get("emoji"):
+        return {"kind": "emoji", "emoji": str(icon["emoji"])}
+    if icon.get("kind") == "image" and icon.get("version"):
+        return {
+            "kind": "image",
+            "media_type": str(icon.get("media_type") or "image/png"),
+            "version": str(icon["version"]),
+        }
+    return None
+
+
+def valid_icon_image(body: AgentIconUpdate) -> tuple[str, bytes]:
+    media_type = body.media_type.strip().lower()
+    if media_type not in ICON_MEDIA_TYPES:
+        fail(400, "agent.icon_media_type", "an icon must be a PNG, JPEG, WebP, or GIF")
+    try:
+        raw = base64.b64decode(body.data, validate=True)
+    except Exception:
+        fail(400, "agent.icon_invalid", "the icon could not be decoded")
+    if not raw:
+        fail(400, "agent.icon_invalid", "the icon is empty")
+    if len(raw) > MAX_ICON_BYTES:
+        fail(413, "agent.icon_too_large", "an icon must be 512 KiB or smaller")
+    # The response serves these bytes back under the media type claimed here, and
+    # `X-Content-Type-Options: nosniff` means the browser will not second-guess it.
+    if not raw.startswith(ICON_MEDIA_TYPES[media_type]):
+        fail(
+            400, "agent.icon_invalid", "the icon is not the image type it claims to be"
+        )
+    return media_type, raw
+
+
+def valid_icon_emoji(body: AgentIconUpdate) -> str:
+    emoji = body.emoji.strip()
+    if not emoji:
+        fail(400, "agent.icon_invalid", "an emoji icon needs an emoji")
+    if any(character.isspace() or ord(character) < 0x20 for character in emoji):
+        fail(400, "agent.icon_invalid", "an emoji icon must be a single symbol")
+    return emoji
+
+
 async def working_agent_ids(agent_ids: list[str]) -> set[str]:
     """Which of these agents have a delivery out, in two queries rather than two per agent.
 
@@ -989,6 +1060,7 @@ async def agent_payload(
             key: value for key, value in capabilities.items() if key != "model_catalog"
         }
     data["capabilities"] = capabilities
+    data["icon"] = icon_payload(data.get("icon"))
     if online is None:
         online = await online_agent_ids([agent_id])
     if working is None:
@@ -1219,6 +1291,72 @@ async def update_agent(
     }
 
 
+@app.put("/api/v1/agents/{agent_id}/icon")
+async def set_agent_icon(
+    agent_id: str, body: AgentIconUpdate, p: Principal = Depends(principal)
+):
+    """Give an agent a face: an emoji, or a picture the browser has already squared off.
+
+    Purely a control-plane record — the agent is never told and does not care. The bytes
+    live in `agent_icons` rather than on the agent row, because the row is read by every
+    fleet poll and a portrait has no business in that answer.
+    """
+    agent = await owned_agent(agent_id, p)
+    if body.kind == "emoji":
+        icon = {"kind": "emoji", "emoji": valid_icon_emoji(body)}
+        await store.delete("agent_icons", agent_id)
+    else:
+        media_type, raw = valid_icon_image(body)
+        version = hashlib.sha256(raw).hexdigest()[:16]
+        await store.update(
+            "agent_icons",
+            agent_id,
+            {
+                "user_id": p.user_id,
+                "media_type": media_type,
+                "data": base64.b64encode(raw).decode(),
+                "version": version,
+                "updated": now(),
+            },
+            upsert=True,
+        )
+        icon = {"kind": "image", "media_type": media_type, "version": version}
+    await store.update("agents", agent_id, {"icon": icon})
+    return await agent_payload({**agent, "icon": icon})
+
+
+@app.delete("/api/v1/agents/{agent_id}/icon")
+async def clear_agent_icon(agent_id: str, p: Principal = Depends(principal)):
+    agent = await owned_agent(agent_id, p)
+    await store.delete("agent_icons", agent_id)
+    await store.update("agents", agent_id, {"icon": None})
+    return await agent_payload({**agent, "icon": None})
+
+
+@app.get("/api/v1/agents/{agent_id}/icon")
+async def read_agent_icon(
+    agent_id: str, request: Request, p: Principal = Depends(principal)
+):
+    """The picture itself.
+
+    Answered with a strong ETag: the console asks once per version and keeps what it got,
+    so an icon costs one request for as long as it stays the same picture.
+    """
+    await owned_agent(agent_id, p)
+    row = await store.find_one("agent_icons", {"id": agent_id})
+    if not row:
+        fail(404, "agent.icon_not_found", "this agent has no picture")
+    tag = f'"{row.get("version", "")}"'
+    headers = {"ETag": tag, "Cache-Control": "private, max-age=86400"}
+    if request.headers.get("if-none-match") == tag:
+        return Response(status_code=304, headers=headers)
+    return Response(
+        content=base64.b64decode(row["data"]),
+        media_type=row.get("media_type", "image/png"),
+        headers=headers,
+    )
+
+
 @app.delete("/api/v1/agents/{agent_id}")
 async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
     row = await store.find_one("agents", {"id": agent_id})
@@ -1227,6 +1365,7 @@ async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
     owner(row["user_id"], p)
     await store.delete_many("llm_auth_flows", {"agent_id": agent_id})
     await store.delete_many("agent_sessions", {"agent_id": agent_id})
+    await store.delete("agent_icons", agent_id)
     await store.delete("agents", agent_id)
     plane.connections.pop(agent_id, None)
     return {"deleted": True}
