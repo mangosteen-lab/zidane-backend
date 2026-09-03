@@ -3311,6 +3311,33 @@ async def create_room(body: RoomCreate, p: Principal = Depends(principal)):
     return {"room_id": room_id, "name": body.name or "Room"}
 
 
+@app.delete("/api/v1/rooms/{room_id}")
+async def delete_room(room_id: str, p: Principal = Depends(principal)):
+    """Forget a room and everything said in it.
+
+    The default room is not deletable: `list_rooms` recreates one the moment none is
+    there, so deleting it would only look like it had worked. Threads in a room are
+    dropped the way `delete_thread` drops one — an agent that answered here is told to
+    let go of that conversation's session.
+    """
+    room = await store.find_one("rooms", {"id": room_id})
+    if not room:
+        fail(404, "room.not_found", "room not found")
+    owner(room["user_id"], p)
+    if room.get("is_default"):
+        fail(409, "room.default", "the default room cannot be deleted")
+    for thread in await store.find_many("threads", {"room_id": room_id}):
+        if thread.get("agent_id"):
+            await plane.send(
+                thread["agent_id"], "DELETE_THREAD", conversation_id=thread["id"]
+            )
+    await store.delete_many("messages", {"room_id": room_id})
+    await store.delete_many("threads", {"room_id": room_id})
+    await store.delete_many("chat_deliveries", {"room_id": room_id})
+    await store.delete("rooms", room_id)
+    return {"deleted": True}
+
+
 @app.get("/api/v1/rooms/{room_id}/messages")
 async def room_messages(room_id: str, p: Principal = Depends(principal)):
     room = await store.find_one("rooms", {"id": room_id})

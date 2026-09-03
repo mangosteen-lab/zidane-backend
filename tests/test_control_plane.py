@@ -2686,3 +2686,69 @@ def test_an_agent_can_be_given_an_emoji_or_a_picture(client) -> None:
             client.get(f"/api/v1/agents/{agent_id}/icon", headers=headers).status_code
             == 404
         )
+
+
+def test_a_room_is_deleted_with_everything_said_in_it(client) -> None:
+    """Deleting a room takes its conversations with it; the default room stays.
+
+    `list_rooms` recreates a default room the moment none is there, so deleting that one
+    would only look like it had worked — it is refused rather than silently undone.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "rooms@example.test", "password": "rooms-password-1"},
+        ).json()["access_token"]
+    }
+    default_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0][
+        "room_id"
+    ]
+    room_id = client.post(
+        "/api/v1/rooms", headers=headers, json={"name": "release-train"}
+    ).json()["room_id"]
+    thread_id = client.post(
+        f"/api/v1/rooms/{room_id}/topics",
+        headers=headers,
+        json={"text": "who is cutting the release?"},
+    ).json()["thread_id"]
+    assert (
+        client.post(
+            f"/api/v1/threads/{thread_id}/messages",
+            headers=headers,
+            json={"text": "me"},
+        ).status_code
+        == 202
+    )
+
+    refused = client.delete(f"/api/v1/rooms/{default_id}", headers=headers)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"]["code"] == "room.default"
+
+    assert client.delete(f"/api/v1/rooms/{room_id}", headers=headers).status_code == 200
+    assert [
+        item["room_id"]
+        for item in client.get("/api/v1/rooms", headers=headers).json()["items"]
+    ] == [default_id]
+    # The conversation opened inside it is gone too, not merely unreachable.
+    assert (
+        client.get(f"/api/v1/threads/{thread_id}/messages", headers=headers).status_code
+        == 404
+    )
+    assert (
+        client.get(f"/api/v1/rooms/{room_id}/messages", headers=headers).status_code
+        == 404
+    )
+
+    # A stranger is told the room does not exist rather than that it may not be touched.
+    stranger = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "stranger-rooms@example.test", "password": "stranger-1234"},
+        ).json()["access_token"]
+    }
+    other = client.post(
+        "/api/v1/rooms", headers=headers, json={"name": "private"}
+    ).json()["room_id"]
+    assert client.delete(f"/api/v1/rooms/{other}", headers=stranger).status_code == 404
