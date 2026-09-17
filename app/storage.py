@@ -83,6 +83,24 @@ class MongoStore:
         await self.db.rooms.create_index(
             [("user_id", ASCENDING), ("is_default", ASCENDING)]
         )
+        # An organization room is reached through its members and its agents, not its
+        # owner: who can see it, and which rooms an agent has been added to.
+        await self.db.rooms.create_index([("member_ids", ASCENDING)])
+        await self.db.rooms.create_index([("agents.agent_id", ASCENDING)])
+        await self.db.rooms.create_index([("org_id", ASCENDING)])
+        # The unique index is the rule that a person belongs to at most one organization:
+        # a pending request counts, so nobody can wait on two at once.
+        await self.db.org_memberships.create_index(
+            [("user_id", ASCENDING)], unique=True
+        )
+        await self.db.org_memberships.create_index(
+            [("org_id", ASCENDING), ("status", ASCENDING)]
+        )
+        await self.db.org_invites.create_index([("digest", ASCENDING)], unique=True)
+        await self.db.org_invites.create_index([("org_id", ASCENDING)])
+        await self.db.org_invites.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        )
         await self.db.messages.create_index(
             [("room_id", ASCENDING), ("created", ASCENDING)]
         )
@@ -110,6 +128,9 @@ class MongoStore:
         )
         await self.db.chat_deliveries.create_index(
             [("agent_id", ASCENDING), ("status", ASCENDING)]
+        )
+        await self.db.chat_deliveries.create_index(
+            [("agent_id", ASCENDING), ("created", DESCENDING)]
         )
         await self.db.agent_events.create_index(
             [("agent_id", ASCENDING), ("created", ASCENDING)]
@@ -222,6 +243,14 @@ class MongoStore:
         await self.db[collection].update_one(
             {"_id": record_id}, {"$set": fields}, upsert=upsert
         )
+
+    async def update_where(
+        self, collection: str, query: dict[str, Any], operations: dict[str, Any]
+    ) -> int:
+        """Apply raw update operators (`$addToSet`, `$pull`, …) to every match."""
+        query = {("_id" if key == "id" else key): value for key, value in query.items()}
+        result = await self.db[collection].update_many(query, operations)
+        return result.modified_count
 
     async def replace(self, collection: str, document: dict[str, Any]) -> None:
         payload = dict(document)

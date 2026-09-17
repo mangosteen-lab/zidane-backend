@@ -39,6 +39,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
+from pymongo.errors import DuplicateKeyError
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 
 from app import skill_repository
@@ -456,6 +457,20 @@ def owner(resource_user_id: str, p: Principal):
 class Credentials(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     password: str = Field(min_length=10)
+    # Only read at signup; login ignores it.
+    display_name: str = Field(default="", max_length=80)
+
+
+class ProfileUpdate(BaseModel):
+    display_name: str = Field(min_length=1, max_length=80)
+
+
+class OrgCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class OrgRoleUpdate(BaseModel):
+    role: Literal["admin", "member"]
 
 
 class AgentKeyCreate(BaseModel):
@@ -622,6 +637,16 @@ class MemoryWrite(BaseModel):
 
 class RoomCreate(BaseModel):
     name: str = ""
+    # A shared room belongs to the caller's organization and has members of its own.
+    shared: bool = False
+
+
+class RoomMemberAdd(BaseModel):
+    user_id: str = Field(min_length=1)
+
+
+class RoomAgentAdd(BaseModel):
+    agent_id: str = Field(min_length=1)
 
 
 class RoomMessage(BaseModel):
@@ -817,6 +842,7 @@ async def signup(body: Credentials):
             "id": user_id,
             "email": email,
             "password": password_hash(body.password),
+            "display_name": body.display_name.strip(),
             "created": timestamp,
         },
     )
@@ -866,8 +892,382 @@ async def me(p: Principal = Depends(principal)):
     return {
         "user_id": user["id"],
         "email": user["email"],
+        "display_name": display_name(user),
         "created": user["created"],
     }
+
+
+@app.patch("/api/v1/users/me")
+async def update_me(body: ProfileUpdate, p: Principal = Depends(principal)):
+    name = body.display_name.strip()
+    if not name:
+        fail(400, "user.invalid_name", "a display name cannot be blank")
+    await store.update("users", p.user_id, {"display_name": name})
+    return await me(p)
+
+
+def display_name(user: dict[str, Any] | None) -> str:
+    """What other people see a person called: their chosen name, or their mailbox."""
+    if not user:
+        return "Former member"
+    return (user.get("display_name") or "").strip() or user["email"].split("@")[0]
+
+
+async def user_names(user_ids: set[str]) -> dict[str, str]:
+    """Display names for a set of people, in one query."""
+    if not user_ids:
+        return {}
+    rows = await store.find_many(
+        "users",
+        {"id": {"$in": sorted(user_ids)}},
+        fields=["id", "email", "display_name"],
+    )
+    names = {row["id"]: display_name(row) for row in rows}
+    return {user_id: names.get(user_id, display_name(None)) for user_id in user_ids}
+
+
+ORG_INVITE_TTL_SECONDS = 7 * 86400
+
+
+async def membership_of(user_id: str) -> dict[str, Any] | None:
+    return await store.find_one("org_memberships", {"user_id": user_id})
+
+
+async def active_membership(p: Principal, *, admin: bool = False) -> dict[str, Any]:
+    """The caller's place in their organization, which they must actually hold."""
+    row = await membership_of(p.user_id)
+    if not row or row["status"] != "active":
+        fail(404, "org.not_found", "you do not belong to an organization")
+    if admin and row["role"] != "admin":
+        fail(403, "org.admin_required", "only an organization admin can do this")
+    return row
+
+
+async def is_org_admin(user_id: str, org_id: str | None) -> bool:
+    if not org_id:
+        return False
+    row = await membership_of(user_id)
+    return bool(
+        row
+        and row["org_id"] == org_id
+        and row["status"] == "active"
+        and row["role"] == "admin"
+    )
+
+
+def org_payload(org: dict[str, Any]) -> dict[str, Any]:
+    return {"org_id": org["id"], "name": org["name"], "created": org["created"]}
+
+
+def membership_payload(row: dict[str, Any], names: dict[str, str]) -> dict[str, Any]:
+    return {
+        "user_id": row["user_id"],
+        "display_name": names.get(row["user_id"], display_name(None)),
+        "role": row["role"],
+        "status": row["status"],
+        "created": row["created"],
+        "joined": row.get("joined"),
+    }
+
+
+@app.get("/api/v1/org")
+async def my_org(p: Principal = Depends(principal)):
+    """The caller's organization, or the one they have asked to join, or neither."""
+    row = await membership_of(p.user_id)
+    org = row and await store.find_one("orgs", {"id": row["org_id"]})
+    if not row or not org:
+        return {"org": None, "membership": None}
+    return {
+        "org": org_payload(org),
+        "membership": {
+            "role": row["role"],
+            "status": row["status"],
+            "created": row["created"],
+            "joined": row.get("joined"),
+        },
+    }
+
+
+@app.post("/api/v1/orgs", status_code=201)
+async def create_org(body: OrgCreate, p: Principal = Depends(principal)):
+    """Found an organization. Anyone outside one may; they become its first admin.
+
+    The membership is written before the organization, because its unique index is what
+    decides whether the caller is free to found one — two racing requests cannot both
+    pass a check they made before either wrote.
+    """
+    name = body.name.strip()
+    if not name:
+        fail(400, "org.invalid_name", "an organization needs a name")
+    org_id, timestamp = ident(), now()
+    try:
+        await store.insert(
+            "org_memberships",
+            {
+                "id": ident(),
+                "org_id": org_id,
+                "user_id": p.user_id,
+                "role": "admin",
+                "status": "active",
+                "created": timestamp,
+                "joined": timestamp,
+            },
+        )
+    except DuplicateKeyError:
+        fail(
+            409,
+            "org.already_member",
+            "you already belong to an organization, or have asked to join one",
+        )
+    org = await store.insert(
+        "orgs",
+        {"id": org_id, "name": name, "created_by": p.user_id, "created": timestamp},
+    )
+    return org_payload(org)
+
+
+@app.patch("/api/v1/org")
+async def rename_org(body: OrgCreate, p: Principal = Depends(principal)):
+    membership = await active_membership(p, admin=True)
+    name = body.name.strip()
+    if not name:
+        fail(400, "org.invalid_name", "an organization needs a name")
+    await store.update("orgs", membership["org_id"], {"name": name})
+    return org_payload(await store.find_one("orgs", {"id": membership["org_id"]}))
+
+
+@app.get("/api/v1/org/members")
+async def org_members(p: Principal = Depends(principal)):
+    """Everyone in the organization. Only an admin also sees who is waiting to join."""
+    membership = await active_membership(p)
+    query: dict[str, Any] = {"org_id": membership["org_id"]}
+    if membership["role"] != "admin":
+        query["status"] = "active"
+    rows = await store.find_many("org_memberships", query, sort=[("created", 1)])
+    names = await user_names({row["user_id"] for row in rows})
+    return {"items": [membership_payload(row, names) for row in rows]}
+
+
+@app.post("/api/v1/org/invites", status_code=201)
+async def create_org_invite(p: Principal = Depends(principal)):
+    """A link that lets somebody ask to join. It admits nobody by itself.
+
+    Stored as a digest like every other bearer value here, so the code is shown once;
+    an admin who lost it makes another.
+    """
+    membership = await active_membership(p, admin=True)
+    code, timestamp = token_value(), now()
+    row = await store.insert(
+        "org_invites",
+        {
+            "id": ident(),
+            "digest": token_digest(code),
+            "org_id": membership["org_id"],
+            "created_by": p.user_id,
+            "created": timestamp,
+            "expires": timestamp + ORG_INVITE_TTL_SECONDS,
+            "expires_at": datetime.fromtimestamp(
+                timestamp + ORG_INVITE_TTL_SECONDS, UTC
+            ),
+        },
+    )
+    return {
+        "invite_id": row["id"],
+        "code": code,
+        "created": row["created"],
+        "expires": row["expires"],
+    }
+
+
+@app.get("/api/v1/org/invites")
+async def list_org_invites(p: Principal = Depends(principal)):
+    membership = await active_membership(p, admin=True)
+    rows = await store.find_many(
+        "org_invites",
+        {"org_id": membership["org_id"], "expires": {"$gt": now()}},
+        sort=[("created", -1)],
+    )
+    names = await user_names({row["created_by"] for row in rows})
+    return {
+        "items": [
+            {
+                "invite_id": row["id"],
+                "created_by": {
+                    "user_id": row["created_by"],
+                    "display_name": names[row["created_by"]],
+                },
+                "created": row["created"],
+                "expires": row["expires"],
+            }
+            for row in rows
+        ]
+    }
+
+
+@app.delete("/api/v1/org/invites/{invite_id}")
+async def revoke_org_invite(invite_id: str, p: Principal = Depends(principal)):
+    membership = await active_membership(p, admin=True)
+    row = await store.find_one("org_invites", {"id": invite_id})
+    if not row or row["org_id"] != membership["org_id"]:
+        fail(404, "invite.not_found", "invite not found")
+    await store.delete("org_invites", invite_id)
+    return {"deleted": True}
+
+
+async def live_invite(code: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    row = await store.find_one("org_invites", {"digest": token_digest(code)})
+    org = row and await store.find_one("orgs", {"id": row["org_id"]})
+    # The TTL index sweeps expired invites only once a minute or so.
+    if not row or not org or row["expires"] <= now():
+        fail(404, "invite.invalid", "this invite link is invalid or has expired")
+    return row, org
+
+
+@app.get("/api/v1/invites/{code}")
+async def read_invite(code: str, p: Principal = Depends(principal)):
+    """What an invite link leads to, so the person can decide before asking."""
+    _, org = await live_invite(code)
+    return {"org": org_payload(org)}
+
+
+@app.post("/api/v1/invites/{code}/accept", status_code=201)
+async def accept_invite(code: str, p: Principal = Depends(principal)):
+    """Ask to join. An admin still has to approve before anything in the org is visible."""
+    invite, org = await live_invite(code)
+    try:
+        await store.insert(
+            "org_memberships",
+            {
+                "id": ident(),
+                "org_id": org["id"],
+                "user_id": p.user_id,
+                "role": "member",
+                "status": "pending",
+                "invite_id": invite["id"],
+                "created": now(),
+            },
+        )
+    except DuplicateKeyError:
+        fail(
+            409,
+            "org.already_member",
+            "you already belong to an organization, or have asked to join one",
+        )
+    return await my_org(p)
+
+
+async def org_member(org_id: str, user_id: str) -> dict[str, Any]:
+    row = await membership_of(user_id)
+    if not row or row["org_id"] != org_id:
+        fail(404, "org.member_not_found", "member not found")
+    return row
+
+
+@app.post("/api/v1/org/members/{user_id}/approve")
+async def approve_org_member(user_id: str, p: Principal = Depends(principal)):
+    membership = await active_membership(p, admin=True)
+    row = await org_member(membership["org_id"], user_id)
+    if row["status"] == "pending":
+        await store.update(
+            "org_memberships",
+            row["id"],
+            {"status": "active", "joined": now(), "approved_by": p.user_id},
+        )
+        row = await membership_of(user_id)
+    names = await user_names({user_id})
+    return membership_payload(row, names)
+
+
+@app.patch("/api/v1/org/members/{user_id}")
+async def set_org_member_role(
+    user_id: str, body: OrgRoleUpdate, p: Principal = Depends(principal)
+):
+    membership = await active_membership(p, admin=True)
+    row = await org_member(membership["org_id"], user_id)
+    if row["status"] != "active":
+        fail(409, "org.member_pending", "approve this request before giving it a role")
+    if row["role"] == "admin" and body.role != "admin":
+        await refuse_losing_last_admin(membership["org_id"], allow_empty=False)
+    await store.update("org_memberships", row["id"], {"role": body.role})
+    names = await user_names({user_id})
+    return membership_payload({**row, "role": body.role}, names)
+
+
+async def refuse_losing_last_admin(org_id: str, *, allow_empty: bool) -> None:
+    """An organization with people in it always keeps somebody who can run it."""
+    admins = await store.count(
+        "org_memberships", {"org_id": org_id, "status": "active", "role": "admin"}
+    )
+    if admins > 1:
+        return
+    members = await store.count(
+        "org_memberships", {"org_id": org_id, "status": "active"}
+    )
+    if allow_empty and members <= 1:
+        return
+    fail(
+        409,
+        "org.last_admin",
+        "make somebody else an admin first: the organization would have none",
+    )
+
+
+@app.delete("/api/v1/org/members/{user_id}")
+async def remove_org_member(user_id: str, p: Principal = Depends(principal)):
+    """Leave, be removed, withdraw a request, or have one rejected — one route for all.
+
+    A person may always do this to themselves; anyone else needs an admin.
+    """
+    own = await membership_of(p.user_id)
+    if not own:
+        fail(404, "org.not_found", "you do not belong to an organization")
+    row = await org_member(own["org_id"], user_id)
+    if user_id != p.user_id:
+        await active_membership(p, admin=True)
+    if row["status"] == "pending":
+        await store.delete("org_memberships", row["id"])
+        return {"deleted": True}
+    if row["role"] == "admin":
+        await refuse_losing_last_admin(row["org_id"], allow_empty=True)
+    await leave_org(row)
+    return {"deleted": True}
+
+
+async def leave_org(membership: dict[str, Any]) -> None:
+    """Take somebody out of an organization, and out of everything it shares.
+
+    Rooms they own pass to an admin before they leave them, so a room is never left
+    without an owner and nothing anyone said is lost. Their agents come out of every
+    room with them: an agent is only ever in a room its owner can see. The last member
+    leaving takes the organization with them.
+    """
+    org_id, user_id = membership["org_id"], membership["user_id"]
+    await store.delete("org_memberships", membership["id"])
+    remaining = await store.find_many(
+        "org_memberships",
+        {"org_id": org_id, "status": "active"},
+        sort=[("joined", 1)],
+    )
+    if not remaining:
+        for room in await store.find_many("rooms", {"org_id": org_id}):
+            await erase_room(room)
+        await store.delete_many("org_memberships", {"org_id": org_id})
+        await store.delete_many("org_invites", {"org_id": org_id})
+        await store.delete("orgs", org_id)
+        return
+    heir = next((row for row in remaining if row["role"] == "admin"), remaining[0])
+    await store.update_where(
+        "rooms",
+        {"org_id": org_id, "user_id": user_id},
+        {
+            "$set": {"user_id": heir["user_id"]},
+            "$addToSet": {"member_ids": heir["user_id"]},
+        },
+    )
+    for room in await store.find_many(
+        "rooms", {"org_id": org_id, "member_ids": user_id}
+    ):
+        await leave_room(room, user_id)
 
 
 @app.post("/api/v1/agent-keys", status_code=201)
@@ -1264,6 +1664,18 @@ async def update_agent(
     duplicate = await store.find_one("agents", {"user_id": p.user_id, "name": name})
     if duplicate and duplicate["id"] != agent_id:
         fail(409, "agent.name_in_use", "another agent already uses this name")
+    if name.lower() != agent["name"].lower():
+        # A shared room tells agents apart by name alone, whoever owns them.
+        for room in await store.find_many("rooms", {"agents.agent_id": agent_id}):
+            if any(
+                other["id"] != agent_id and other["name"].lower() == name.lower()
+                for other in await room_agents(room)
+            ):
+                fail(
+                    409,
+                    "room.agent_name_in_use",
+                    f"an agent in the room {room['name']} already uses this name",
+                )
     revision = ident()
     info = {
         "name": name,
@@ -1340,9 +1752,16 @@ async def read_agent_icon(
     """The picture itself.
 
     Answered with a strong ETag: the console asks once per version and keeps what it got,
-    so an icon costs one request for as long as it stays the same picture.
+    so an icon costs one request for as long as it stays the same picture. Anybody who
+    shares a room with the agent sees its face, not just its owner.
     """
-    await owned_agent(agent_id, p)
+    agent = await store.find_one("agents", {"id": agent_id})
+    if not agent:
+        fail(404, "agent.not_found", "agent not found")
+    if agent["user_id"] != p.user_id and not await store.find_one(
+        "rooms", {"agents.agent_id": agent_id, "member_ids": p.user_id}
+    ):
+        fail(404, "resource.not_found", "resource not found")
     row = await store.find_one("agent_icons", {"id": agent_id})
     if not row:
         fail(404, "agent.icon_not_found", "this agent has no picture")
@@ -1363,6 +1782,11 @@ async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
     if not row:
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
+    await store.update_where(
+        "rooms",
+        {"agents.agent_id": agent_id},
+        {"$pull": {"agents": {"agent_id": agent_id}}},
+    )
     await store.delete_many("llm_auth_flows", {"agent_id": agent_id})
     await store.delete_many("agent_sessions", {"agent_id": agent_id})
     await store.delete("agent_icons", agent_id)
@@ -1384,11 +1808,56 @@ def thread_payload(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def owned_thread(thread_id: str, p: Principal) -> dict[str, Any]:
+async def visible_room(room_id: str, p: Principal) -> dict[str, Any]:
+    """A room the caller may read and speak in.
+
+    A personal room is its owner's alone. An organization room is its members' — the
+    owner is always one of them — and to everyone else it does not exist.
+    """
+    room = await store.find_one("rooms", {"id": room_id})
+    if not room:
+        fail(404, "room.not_found", "room not found")
+    if room.get("org_id"):
+        if p.user_id not in room.get("member_ids", []):
+            fail(404, "room.not_found", "room not found")
+    else:
+        owner(room["user_id"], p)
+    return room
+
+
+async def may_manage_room(room: dict[str, Any], p: Principal) -> bool:
+    """Its owner, or an admin of the organization it belongs to."""
+    return room["user_id"] == p.user_id or await is_org_admin(
+        p.user_id, room.get("org_id")
+    )
+
+
+async def room_agents(room: dict[str, Any]) -> list[dict[str, Any]]:
+    """The agents a room can mention.
+
+    A personal room reaches every agent its owner has, as it always has. An organization
+    room reaches only the agents that were added to it, whoever owns them.
+    """
+    if room.get("org_id"):
+        ids = [entry["agent_id"] for entry in room.get("agents", [])]
+        if not ids:
+            return []
+        return await store.find_many("agents", {"id": {"$in": ids}})
+    return await store.find_many("agents", {"user_id": room["user_id"]})
+
+
+async def visible_thread(thread_id: str, p: Principal) -> dict[str, Any]:
+    """A thread the caller may read and reply in: their agent's, or their room's."""
     row = await store.find_one("threads", {"id": thread_id})
     if not row:
         fail(404, "thread.not_found", "thread not found")
-    owner(row["user_id"], p)
+    if row.get("room_id"):
+        try:
+            await visible_room(row["room_id"], p)
+        except HTTPException:
+            fail(404, "thread.not_found", "thread not found")
+    else:
+        owner(row["user_id"], p)
     return row
 
 
@@ -1403,11 +1872,16 @@ async def message_payloads(
         for row in await store.find_many("threads", scope)
         if row.get("parent_message_id")
     }
+    names = await user_names(
+        {row["author_id"] for row in rows if row["author_type"] == "user"}
+    )
     return [
         {
             "message_id": row["id"],
             "author_type": row["author_type"],
             "author_id": row["author_id"],
+            # A shared room has more than one person in it; say which one spoke.
+            "author_name": names.get(row["author_id"]),
             "text": row["text"],
             "created": row["created"],
             # Present only on a message the control plane generated, never on a written
@@ -1425,25 +1899,27 @@ async def message_payloads(
     ]
 
 
-async def owned_message(message_id: str, p: Principal) -> dict[str, Any]:
+async def visible_message(message_id: str, p: Principal) -> dict[str, Any]:
     row = await store.find_one("messages", {"id": message_id})
     if not row:
         fail(404, "message.not_found", "message not found")
-    scope = (
-        await store.find_one("rooms", {"id": row["room_id"]})
-        if row.get("room_id")
-        else await store.find_one("agents", {"id": row.get("agent_id", "")})
-    )
-    if not scope:
+    if row.get("room_id"):
+        try:
+            await visible_room(row["room_id"], p)
+        except HTTPException:
+            fail(404, "message.not_found", "message not found")
+        return row
+    agent = await store.find_one("agents", {"id": row.get("agent_id", "")})
+    if not agent:
         fail(404, "message.not_found", "message not found")
-    owner(scope["user_id"], p)
+    owner(agent["user_id"], p)
     return row
 
 
 @app.post("/api/v1/messages/{message_id}/threads", status_code=201)
 async def open_thread(message_id: str, p: Principal = Depends(principal)):
     """Start a thread on a message, or return the one already hanging off it."""
-    message = await owned_message(message_id, p)
+    message = await visible_message(message_id, p)
     if message.get("thread_id"):
         fail(409, "thread.nested", "a thread reply cannot start a thread of its own")
     existing = await store.find_one("threads", {"parent_message_id": message_id})
@@ -1582,21 +2058,18 @@ async def open_room_topic(
     room_id: str, body: RoomMessage, p: Principal = Depends(principal)
 ):
     """Start a room conversation. Dispatch is by mention, exactly as in the room itself."""
-    room = await store.find_one("rooms", {"id": room_id})
-    if not room:
-        fail(404, "room.not_found", "room not found")
-    owner(room["user_id"], p)
+    room = await visible_room(room_id, p)
     message, thread = await start_topic({"room_id": room_id}, p.user_id, body.text)
-    agents = await store.find_many("agents", {"user_id": p.user_id})
     sent = await dispatch_group_message(
         room,
         body.text,
         ident(),
-        mentioned_agents(body.text, agents),
+        mentioned_agents(body.text, await room_agents(room)),
         hop=0,
         visited=[],
         source_agent_id=None,
         thread_id=thread["id"],
+        requested_by=p.user_id,
     )
     return {
         **thread_payload(thread),
@@ -1621,8 +2094,22 @@ async def agent_messages(agent_id: str, p: Principal = Depends(principal)):
 
 @app.delete("/api/v1/threads/{thread_id}")
 async def delete_thread(thread_id: str, p: Principal = Depends(principal)):
-    """Forget a thread here, and ask the agent to drop its session and workspace."""
-    row = await owned_thread(thread_id, p)
+    """Forget a thread here, and ask the agent to drop its session and workspace.
+
+    In an organization room a conversation is everybody's, so only the person who
+    started it, the room's owner, or an org admin may take it away from the rest.
+    """
+    row = await visible_thread(thread_id, p)
+    if row.get("room_id"):
+        room = await store.find_one("rooms", {"id": row["room_id"]})
+        if (
+            room.get("org_id")
+            and row["user_id"] != p.user_id
+            and not await may_manage_room(room, p)
+        ):
+            fail(403, "thread.forbidden", "only whoever started it can delete this")
+        # Deliveries stay: they are the agent owner's record of what it was asked.
+        await release_room_sessions(room["id"], thread_id=thread_id)
     if row.get("agent_id"):
         await plane.send(row["agent_id"], "DELETE_THREAD", conversation_id=thread_id)
     await store.delete_many("messages", {"thread_id": thread_id})
@@ -1636,7 +2123,7 @@ async def post_thread_message(
     thread_id: str, body: RoomMessage, p: Principal = Depends(principal)
 ):
     """Reply in a thread. A room thread dispatches by mention; a direct one to its agent."""
-    row = await owned_thread(thread_id, p)
+    row = await visible_thread(thread_id, p)
     timestamp = now()
     await store.insert(
         "messages",
@@ -1661,7 +2148,7 @@ async def post_thread_message(
     )
     if row.get("room_id"):
         room = await store.find_one("rooms", {"id": row["room_id"]})
-        agents = await store.find_many("agents", {"user_id": p.user_id})
+        agents = await room_agents(room)
         targets = mentioned_agents(body.text, agents)
         if not targets:
             # Replying to an agent in its own thread means replying to that agent,
@@ -1680,6 +2167,7 @@ async def post_thread_message(
             visited=[],
             source_agent_id=None,
             thread_id=thread_id,
+            requested_by=p.user_id,
         )
         return {"accepted": True, "dispatched": sent}
 
@@ -1709,7 +2197,7 @@ async def post_thread_message(
 @app.get("/api/v1/threads/{thread_id}/messages")
 async def thread_messages(thread_id: str, p: Principal = Depends(principal)):
     """A thread's replies, with the message it hangs off."""
-    row = await owned_thread(thread_id, p)
+    row = await visible_thread(thread_id, p)
     parent = await store.find_one("messages", {"id": row["parent_message_id"]})
     pending = await store.find_many(
         "prompt_deliveries", {"thread_id": thread_id}, limit=20
@@ -2086,6 +2574,65 @@ async def agent_events(
     )
     return {
         "items": [{"created": row["created"], **row["event"]} for row in reversed(rows)]
+    }
+
+
+@app.get("/api/v1/agents/{agent_id}/activity")
+async def agent_activity(
+    agent_id: str, limit: int = 100, p: Principal = Depends(principal)
+):
+    """Everything this agent was asked in rooms, and by whom — its owner's alone.
+
+    An agent added to a shared room answers anybody in it with its owner's credentials,
+    memory, and tools; this is how the owner keeps an eye on that. It outlives a deleted
+    thread or organization room, because it is the owner's record rather than the room's.
+    """
+    await owned_agent(agent_id, p)
+    rows = await store.find_many(
+        "chat_deliveries",
+        {"agent_id": agent_id},
+        sort=[("created", -1)],
+        limit=max(1, min(limit, 500)),
+    )
+    rooms = {
+        room["id"]: room
+        for room in await store.find_many(
+            "rooms",
+            {"id": {"$in": sorted({row["room_id"] for row in rows})}},
+            fields=["id", "name", "org_id", "member_ids"],
+        )
+    }
+    requesters = {row["requested_by"] for row in rows if row.get("requested_by")}
+    names = await user_names(requesters)
+    return {
+        "items": [
+            {
+                "delivery_id": row["id"],
+                "room_id": row["room_id"],
+                "room_name": rooms[row["room_id"]]["name"]
+                if row["room_id"] in rooms
+                else None,
+                # Whether the owner can still open the conversation it happened in.
+                "room_visible": row["room_id"] in rooms
+                and (
+                    not rooms[row["room_id"]].get("org_id")
+                    or p.user_id in rooms[row["room_id"]].get("member_ids", [])
+                ),
+                "thread_id": row.get("thread_id"),
+                "requested_by": {
+                    "user_id": row["requested_by"],
+                    "display_name": names[row["requested_by"]],
+                    "is_owner": row["requested_by"] == p.user_id,
+                }
+                if row.get("requested_by")
+                else None,
+                "source_agent_id": row.get("source_agent_id"),
+                "text": row.get("text"),
+                "status": row["status"],
+                "created": row["created"],
+            }
+            for row in rows
+        ]
     }
 
 
@@ -3233,20 +3780,32 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
             item["secret_entries"] = {}
 
 
+async def visible_rooms(user_id: str) -> list[dict[str, Any]]:
+    """The caller's personal rooms, then the organization rooms they are a member of."""
+    personal = await store.find_many("rooms", {"user_id": user_id, "org_id": None})
+    shared = await store.find_many(
+        "rooms", {"member_ids": user_id}, sort=[("created", 1)]
+    )
+    return personal + shared
+
+
+def room_payload(room: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "room_id": room["id"],
+        "name": room["name"],
+        "is_default": room.get("is_default", False),
+        "org_id": room.get("org_id"),
+        "owner_id": room["user_id"],
+        "member_count": len(room.get("member_ids", [])) if room.get("org_id") else 1,
+        "agent_ids": [entry["agent_id"] for entry in room.get("agents", [])],
+        "created": room["created"],
+    }
+
+
 @app.get("/api/v1/rooms")
 async def list_rooms(p: Principal = Depends(principal)):
     await store.default_room(p.user_id, ident(), now())
-    return {
-        "items": [
-            {
-                "room_id": r["id"],
-                "name": r["name"],
-                "is_default": r["is_default"],
-                "created": r["created"],
-            }
-            for r in await store.find_many("rooms", {"user_id": p.user_id})
-        ]
-    }
+    return {"items": [room_payload(r) for r in await visible_rooms(p.user_id)]}
 
 
 @app.get("/api/v1/chat/activity")
@@ -3258,15 +3817,16 @@ async def chat_activity(p: Principal = Depends(principal)):
     It reports a *running total* of messages the account did not write rather than a
     count since some timestamp: the browser remembers the total it had seen when it last
     read a conversation, and the difference is what is new. Two integers cannot disagree
-    about a clock the way two timestamps can.
+    about a clock the way two timestamps can. In a shared room what somebody else wrote
+    is as new as what an agent did.
 
     Read-only and derived — nothing here is stored, and read state stays in the browser.
     """
-    rooms = await store.find_many("rooms", {"user_id": p.user_id})
+    rooms = await visible_rooms(p.user_id)
     agents = await store.find_many("agents", {"user_id": p.user_id})
     room_ids = [room["id"] for room in rooms]
     agent_ids = [agent["id"] for agent in agents]
-    incoming = {"author_type": {"$ne": "user"}}
+    incoming = {"author_id": {"$ne": p.user_id}}
     room_query = {"room_id": {"$in": room_ids}, **incoming}
     agent_query = {"agent_id": {"$in": agent_ids}, **incoming}
     room_counts, room_newest, agent_counts, agent_newest = (
@@ -3297,18 +3857,212 @@ async def chat_activity(p: Principal = Depends(principal)):
 
 @app.post("/api/v1/rooms", status_code=201)
 async def create_room(body: RoomCreate, p: Principal = Depends(principal)):
-    room_id = ident()
-    await store.insert(
+    """A personal room, or — with `shared` — a room in the caller's organization.
+
+    A shared room starts with its creator as its only member and no agents: people are
+    invited, and each brings their own agents in.
+    """
+    room = {
+        "id": ident(),
+        "user_id": p.user_id,
+        "name": body.name.strip() or "Room",
+        "is_default": False,
+        "created": now(),
+    }
+    if body.shared:
+        membership = await active_membership(p)
+        room |= {
+            "org_id": membership["org_id"],
+            "created_by": p.user_id,
+            "member_ids": [p.user_id],
+            "agents": [],
+        }
+    await store.insert("rooms", room)
+    return room_payload(room)
+
+
+@app.get("/api/v1/rooms/{room_id}")
+async def get_room(room_id: str, p: Principal = Depends(principal)):
+    """Who is in a room and which agents answer in it, with enough to draw each."""
+    room = await visible_room(room_id, p)
+    agents = await room_agents(room)
+    member_ids = room.get("member_ids") or [room["user_id"]]
+    names = await user_names(set(member_ids) | {agent["user_id"] for agent in agents})
+    added = {entry["agent_id"]: entry for entry in room.get("agents", [])}
+    online = await online_agent_ids([agent["id"] for agent in agents])
+    return {
+        **room_payload(room),
+        "can_manage": await may_manage_room(room, p),
+        "members": [
+            {
+                "user_id": user_id,
+                "display_name": names[user_id],
+                "is_owner": user_id == room["user_id"],
+            }
+            for user_id in member_ids
+        ],
+        "agents": [
+            {
+                "agent_id": agent["id"],
+                "name": agent["name"],
+                "description": agent.get("description", ""),
+                "icon": icon_payload(agent.get("icon")),
+                "online": agent["id"] in online,
+                "owner": {
+                    "user_id": agent["user_id"],
+                    "display_name": names[agent["user_id"]],
+                },
+                "added_by": added.get(agent["id"], {}).get(
+                    "added_by", agent["user_id"]
+                ),
+            }
+            for agent in sorted(agents, key=lambda agent: agent["name"].lower())
+        ],
+    }
+
+
+def shared_room(room: dict[str, Any]) -> None:
+    if not room.get("org_id"):
+        fail(409, "room.personal", "a personal room has no members or added agents")
+
+
+@app.post("/api/v1/rooms/{room_id}/members", status_code=201)
+async def add_room_member(
+    room_id: str, body: RoomMemberAdd, p: Principal = Depends(principal)
+):
+    """Invite somebody from the same organization. Any member may."""
+    room = await visible_room(room_id, p)
+    shared_room(room)
+    member = await membership_of(body.user_id)
+    if not member or member["org_id"] != room["org_id"] or member["status"] != "active":
+        fail(404, "org.member_not_found", "member not found")
+    await store.update_where(
+        "rooms", {"id": room_id}, {"$addToSet": {"member_ids": body.user_id}}
+    )
+    return await get_room(room_id, p)
+
+
+@app.delete("/api/v1/rooms/{room_id}/members/{user_id}")
+async def remove_room_member(
+    room_id: str, user_id: str, p: Principal = Depends(principal)
+):
+    """Leave a room, or — as its owner or an org admin — take somebody out of it.
+
+    The owner cannot leave: a room always has somebody who can manage it, so the owner
+    deletes it instead.
+    """
+    room = await visible_room(room_id, p)
+    shared_room(room)
+    if user_id != p.user_id and not await may_manage_room(room, p):
+        fail(403, "room.forbidden", "only the room's owner or an admin can do this")
+    if user_id not in room.get("member_ids", []):
+        fail(404, "room.member_not_found", "member not found")
+    if user_id == room["user_id"]:
+        fail(409, "room.owner", "the room's owner cannot leave it; delete it instead")
+    await leave_room(room, user_id)
+    return {"deleted": True}
+
+
+async def leave_room(room: dict[str, Any], user_id: str) -> None:
+    """Take a person out of a room, and their agents with them."""
+    theirs = {
+        agent["id"] for agent in await room_agents(room) if agent["user_id"] == user_id
+    }
+    for agent_id in theirs:
+        await remove_agent_from_room(room, agent_id)
+    await store.update_where(
+        "rooms", {"id": room["id"]}, {"$pull": {"member_ids": user_id}}
+    )
+
+
+@app.post("/api/v1/rooms/{room_id}/agents", status_code=201)
+async def add_room_agent(
+    room_id: str, body: RoomAgentAdd, p: Principal = Depends(principal)
+):
+    """Bring one of your own agents into a room. Nobody can add somebody else's.
+
+    Everybody in the room can then mention it, and it answers with its owner's
+    credentials, memory, and tools — the owner watches what it is asked from its
+    Activity page. Names must be unique in the room, or a mention could not say which.
+    """
+    room = await visible_room(room_id, p)
+    shared_room(room)
+    agent = await owned_agent(body.agent_id, p)
+    present = await room_agents(room)
+    if any(item["id"] == agent["id"] for item in present):
+        return await get_room(room_id, p)
+    if any(item["name"].lower() == agent["name"].lower() for item in present):
+        fail(
+            409,
+            "room.agent_name_in_use",
+            "an agent with this name is already in the room",
+        )
+    await store.update_where(
         "rooms",
+        {"id": room_id, "agents.agent_id": {"$ne": agent["id"]}},
         {
-            "id": room_id,
-            "user_id": p.user_id,
-            "name": body.name or "Room",
-            "is_default": False,
-            "created": now(),
+            "$push": {
+                "agents": {
+                    "agent_id": agent["id"],
+                    "added_by": p.user_id,
+                    "added": now(),
+                }
+            }
         },
     )
-    return {"room_id": room_id, "name": body.name or "Room"}
+    return await get_room(room_id, p)
+
+
+@app.delete("/api/v1/rooms/{room_id}/agents/{agent_id}")
+async def remove_room_agent(
+    room_id: str, agent_id: str, p: Principal = Depends(principal)
+):
+    """Take an agent out of a room: its owner may at any time, as may the room's managers."""
+    room = await visible_room(room_id, p)
+    shared_room(room)
+    agent = next(
+        (item for item in await room_agents(room) if item["id"] == agent_id), None
+    )
+    if not agent:
+        fail(404, "room.agent_not_found", "agent is not in this room")
+    if agent["user_id"] != p.user_id and not await may_manage_room(room, p):
+        fail(403, "room.forbidden", "only the agent's owner or the room's owner can")
+    await remove_agent_from_room(room, agent_id)
+    return {"deleted": True}
+
+
+async def remove_agent_from_room(room: dict[str, Any], agent_id: str) -> None:
+    await store.update_where(
+        "rooms", {"id": room["id"]}, {"$pull": {"agents": {"agent_id": agent_id}}}
+    )
+    await release_room_sessions(room["id"], agent_ids={agent_id})
+
+
+async def release_room_sessions(
+    room_id: str,
+    *,
+    agent_ids: set[str] | None = None,
+    thread_id: str | None = None,
+) -> None:
+    """Ask agents to drop the sessions they hold for a room's conversations.
+
+    A room thread has no single agent — every agent mentioned in it keeps a session under
+    the thread's id — so who holds what is read from the deliveries. An agent that is
+    offline keeps its session until its own retention sweeps it.
+    """
+    query: dict[str, Any] = {"room_id": room_id}
+    if agent_ids is not None:
+        query["agent_id"] = {"$in": sorted(agent_ids)}
+    if thread_id is not None:
+        query["thread_id"] = thread_id
+    held = {
+        (row["agent_id"], row.get("thread_id") or room_id)
+        for row in await store.find_many(
+            "chat_deliveries", query, fields=["agent_id", "thread_id"]
+        )
+    }
+    for agent_id, conversation_id in sorted(held):
+        await plane.send(agent_id, "DELETE_THREAD", conversation_id=conversation_id)
 
 
 @app.delete("/api/v1/rooms/{room_id}")
@@ -3316,37 +4070,73 @@ async def delete_room(room_id: str, p: Principal = Depends(principal)):
     """Forget a room and everything said in it.
 
     The default room is not deletable: `list_rooms` recreates one the moment none is
-    there, so deleting it would only look like it had worked. Threads in a room are
-    dropped the way `delete_thread` drops one — an agent that answered here is told to
-    let go of that conversation's session.
+    there, so deleting it would only look like it had worked. Every agent that answered
+    here is told to let go of the sessions it kept for the room. An organization room
+    can only be deleted by its owner or an org admin.
     """
-    room = await store.find_one("rooms", {"id": room_id})
-    if not room:
-        fail(404, "room.not_found", "room not found")
-    owner(room["user_id"], p)
+    room = await visible_room(room_id, p)
     if room.get("is_default"):
         fail(409, "room.default", "the default room cannot be deleted")
-    for thread in await store.find_many("threads", {"room_id": room_id}):
-        if thread.get("agent_id"):
-            await plane.send(
-                thread["agent_id"], "DELETE_THREAD", conversation_id=thread["id"]
-            )
+    if not await may_manage_room(room, p):
+        fail(403, "room.forbidden", "only the room's owner or an admin can delete it")
+    await erase_room(room)
+    return {"deleted": True}
+
+
+async def erase_room(room: dict[str, Any]) -> None:
+    room_id = room["id"]
+    await release_room_sessions(room_id)
     await store.delete_many("messages", {"room_id": room_id})
     await store.delete_many("threads", {"room_id": room_id})
-    await store.delete_many("chat_deliveries", {"room_id": room_id})
+    if not room.get("org_id"):
+        # In an organization room the deliveries are what other people's agents were
+        # asked, and they are their owners' record of it; a personal room has no one else.
+        await store.delete_many("chat_deliveries", {"room_id": room_id})
     await store.delete("rooms", room_id)
-    return {"deleted": True}
 
 
 @app.get("/api/v1/rooms/{room_id}/messages")
 async def room_messages(room_id: str, p: Principal = Depends(principal)):
-    room = await store.find_one("rooms", {"id": room_id})
-    if not room:
-        fail(404, "room.not_found", "room not found")
-    owner(room["user_id"], p)
+    room = await visible_room(room_id, p)
     return {
         "items": await message_payloads({"room_id": room_id}, None),
         "working": await working_agents(room),
+    }
+
+
+@app.get("/api/v1/rooms/{room_id}/events")
+async def room_events(
+    room_id: str,
+    conversation_id: str,
+    limit: int = 500,
+    p: Principal = Depends(principal),
+):
+    """A room conversation's live events, from every agent in the room.
+
+    What a member watches a reply arrive through when the agent answering is not theirs,
+    and whose own feed they therefore cannot read. Narrowed to the room's own stream or
+    one of its threads, and to agents still in the room.
+    """
+    room = await visible_room(room_id, p)
+    if conversation_id != room_id:
+        thread = await store.find_one("threads", {"id": conversation_id})
+        if not thread or thread.get("room_id") != room_id:
+            fail(404, "thread.not_found", "thread not found")
+    agent_ids = [agent["id"] for agent in await room_agents(room)]
+    rows = await store.find_many(
+        "agent_events",
+        {
+            "agent_id": {"$in": agent_ids},
+            "event.conversation_id": conversation_id,
+        },
+        sort=[("created", -1)],
+        limit=max(1, min(limit, 2_000)),
+    )
+    return {
+        "items": [
+            {"created": row["created"], "agent_id": row["agent_id"], **row["event"]}
+            for row in reversed(rows)
+        ]
     }
 
 
@@ -3366,7 +4156,7 @@ async def working_agents(room: dict[str, Any]) -> list[str]:
     cutoff = now() - WORKING_TTL_SECONDS
     online = {
         agent["id"]
-        for agent in await store.find_many("agents", {"user_id": room["user_id"]})
+        for agent in await room_agents(room)
         if agent.get("status") == "ONLINE"
     }
     return sorted(
@@ -3400,6 +4190,27 @@ def mentioned_agents(
     return targets
 
 
+async def speaker(
+    requested_by: str | None, source_agent_id: str | None
+) -> dict[str, Any] | None:
+    """Who is talking, as the agent is told: a person in the room, or another agent."""
+    if source_agent_id:
+        agent = await store.find_one("agents", {"id": source_agent_id})
+        return {
+            "type": "agent",
+            "agent_id": source_agent_id,
+            "name": agent["name"] if agent else "",
+        }
+    if requested_by:
+        user = await store.find_one("users", {"id": requested_by})
+        return {
+            "type": "user",
+            "user_id": requested_by,
+            "display_name": display_name(user),
+        }
+    return None
+
+
 async def dispatch_group_message(
     room: dict[str, Any],
     text: str,
@@ -3410,9 +4221,20 @@ async def dispatch_group_message(
     visited: list[str],
     source_agent_id: str | None,
     thread_id: str | None = None,
+    requested_by: str | None = None,
 ) -> list[str]:
+    """Send a room message to the agents it mentions.
+
+    `requested_by` is the person whose message started the chain, carried through every
+    relay, so an agent's owner can see who set their agent to work. In an organization
+    room the agent is also told who is speaking, and whether that is its owner.
+    """
     if hop > 4:
         return []
+    # Only a shared room has anybody in it but the agents' owner to tell apart.
+    author = (
+        await speaker(requested_by, source_agent_id) if room.get("org_id") else None
+    )
     sent = []
     for agent in targets:
         if await store.count("chat_deliveries", {"trace_id": trace_id}) >= 20:
@@ -3426,6 +4248,8 @@ async def dispatch_group_message(
                 "room_id": room["id"],
                 "thread_id": thread_id,
                 "user_id": room["user_id"],
+                "requested_by": requested_by,
+                "text": text[:2_000],
                 "trace_id": trace_id,
                 "agent_id": agent["id"],
                 "source_agent_id": source_agent_id,
@@ -3444,6 +4268,12 @@ async def dispatch_group_message(
             text=text,
             mentions=[target["name"] for target in targets],
             trace_id=trace_id,
+            author=author
+            and (
+                {**author, "is_owner": author["user_id"] == agent["user_id"]}
+                if author["type"] == "user"
+                else author
+            ),
             group_chat={
                 "room_id": room["id"],
                 "hop": hop,
@@ -3466,10 +4296,7 @@ async def dispatch_group_message(
 async def post_room_message(
     room_id: str, body: RoomMessage, p: Principal = Depends(principal)
 ):
-    room = await store.find_one("rooms", {"id": room_id})
-    if not room:
-        fail(404, "room.not_found", "room not found")
-    owner(room["user_id"], p)
+    room = await visible_room(room_id, p)
     trace = ident()
     await store.insert(
         "messages",
@@ -3485,8 +4312,7 @@ async def post_room_message(
             "created": now(),
         },
     )
-    agents = await store.find_many("agents", {"user_id": p.user_id})
-    targets = mentioned_agents(body.text, agents)
+    targets = mentioned_agents(body.text, await room_agents(room))
     sent = await dispatch_group_message(
         room,
         body.text,
@@ -3495,6 +4321,7 @@ async def post_room_message(
         hop=0,
         visited=[],
         source_agent_id=None,
+        requested_by=p.user_id,
     )
     return {"trace_id": trace, "deliveries": sent}
 
@@ -4395,9 +5222,7 @@ async def agent_socket(ws: WebSocket):
                                     "created": now(),
                                 },
                             )
-                            agents = await store.find_many(
-                                "agents", {"user_id": room["user_id"]}
-                            )
+                            agents = await room_agents(room)
                             excluded = set(delivery.get("visited", [])) | {agent_id}
                             targets = mentioned_agents(
                                 final_text, agents, exclude=excluded
@@ -4410,6 +5235,9 @@ async def agent_socket(ws: WebSocket):
                                 hop=int(delivery["hop"]) + 1,
                                 visited=delivery.get("visited", []),
                                 source_agent_id=agent_id,
+                                # A hand-off continues the conversation it was made in.
+                                thread_id=delivery.get("thread_id"),
+                                requested_by=delivery.get("requested_by"),
                             )
                 if kind in {"STATE_APPLIED", "RESOURCE_APPLIED"}:
                     await store.update(

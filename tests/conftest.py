@@ -26,6 +26,8 @@ os.environ["ZIDANE_DATA_DIR"] = TEST_DATA_DIR
 os.environ.setdefault("ZIDANE_HEARTBEAT_INTERVAL_SECONDS", "3600")
 # One live thread per slot, so the retention sweep is reachable without creating ten.
 os.environ.setdefault("ZIDANE_THREADS_PER_SLOT", "1")
+# Every test signs its people up from the same address; the suite outgrew twenty a minute.
+os.environ.setdefault("ZIDANE_AUTH_RATE_LIMIT_PER_MINUTE", "1000")
 
 
 @pytest.fixture(scope="session", autouse=True)
