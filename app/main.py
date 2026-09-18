@@ -1927,27 +1927,39 @@ async def message_payloads(
         {row["author_id"] for row in rows if row["author_type"] == "user"}
     )
     return [
-        {
-            "message_id": row["id"],
-            "author_type": row["author_type"],
-            "author_id": row["author_id"],
-            # A shared room has more than one person in it; say which one spoke.
-            "author_name": names.get(row["author_id"]),
-            "text": row["text"],
-            "created": row["created"],
-            # Present only on a message the control plane generated, never on a written
-            # one, so a reader can tell an event from something somebody said.
-            "kind": row.get("kind"),
-            "outcome": row.get("outcome"),
-            "subject": row.get("subject"),
-            "duration": row.get("duration"),
-            "thread": thread_payload(threads[row["id"]])
-            | {"reply_count": threads[row["id"]].get("reply_count", 0)}
-            if row["id"] in threads
-            else None,
-        }
+        message_payload(row, names.get(row["author_id"]), threads.get(row["id"]))
         for row in rows
     ]
+
+
+def message_payload(
+    row: dict[str, Any], author_name: str | None, thread: dict[str, Any] | None
+) -> dict[str, Any]:
+    return {
+        "message_id": row["id"],
+        "author_type": row["author_type"],
+        "author_id": row["author_id"],
+        # A shared room has more than one person in it; say which one spoke.
+        "author_name": author_name,
+        "text": row["text"],
+        "created": row["created"],
+        # Who is working on this: an agent marks what it picked up, and clears the mark
+        # when it answers. An emoji with nobody behind it is not drawn at all.
+        "reactions": {
+            emoji: people
+            for emoji, people in (row.get("reactions") or {}).items()
+            if people
+        },
+        # Present only on a message the control plane generated, never on a written one,
+        # so a reader can tell an event from something somebody said.
+        "kind": row.get("kind"),
+        "outcome": row.get("outcome"),
+        "subject": row.get("subject"),
+        "duration": row.get("duration"),
+        "thread": thread_payload(thread) | {"reply_count": thread.get("reply_count", 0)}
+        if thread
+        else None,
+    }
 
 
 async def visible_message(message_id: str, p: Principal) -> dict[str, Any]:
@@ -2121,6 +2133,7 @@ async def open_room_topic(
         source_agent_id=None,
         thread_id=thread["id"],
         requested_by=p.user_id,
+        message_id=message["id"],
     )
     return {
         **thread_payload(thread),
@@ -2176,10 +2189,11 @@ async def post_thread_message(
     """Reply in a thread. A room thread dispatches by mention; a direct one to its agent."""
     row = await visible_thread(thread_id, p)
     timestamp = now()
+    message_id = ident()
     await store.insert(
         "messages",
         {
-            "id": ident(),
+            "id": message_id,
             "room_id": row.get("room_id"),
             "agent_id": row.get("agent_id"),
             "thread_id": thread_id,
@@ -2202,13 +2216,7 @@ async def post_thread_message(
         agents = await room_agents(room)
         targets = mentioned_agents(body.text, agents)
         if not targets:
-            # Replying to an agent in its own thread means replying to that agent,
-            # the same way it does in any messaging app.
-            parent = await store.find_one("messages", {"id": row["parent_message_id"]})
-            if parent and parent["author_type"] == "agent":
-                targets = [
-                    agent for agent in agents if agent["id"] == parent["author_id"]
-                ]
+            targets = await answering_agent(row, agents)
         sent = await dispatch_group_message(
             room,
             body.text,
@@ -2219,6 +2227,7 @@ async def post_thread_message(
             source_agent_id=None,
             thread_id=thread_id,
             requested_by=p.user_id,
+            message_id=message_id,
         )
         return {"accepted": True, "dispatched": sent}
 
@@ -2260,19 +2269,48 @@ async def thread_messages(thread_id: str, p: Principal = Depends(principal)):
     )
     return {
         "thread": thread_payload(row),
-        "parent": {
-            "message_id": parent["id"],
-            "author_type": parent["author_type"],
-            "author_id": parent["author_id"],
-            "text": parent["text"],
-            "created": parent["created"],
-            "thread": None,
-        }
+        # The opening message is read here as it is read in the list it came from — it
+        # carries who wrote it, and the marks of whoever is working on it.
+        "parent": message_payload(
+            parent,
+            (await user_names({parent["author_id"]})).get(parent["author_id"])
+            if parent["author_type"] == "user"
+            else None,
+            None,
+        )
         if parent
         else None,
         "pending": sorted({item["status"] for item in pending}),
         "items": await message_payloads(scope, thread_id),
     }
+
+
+async def answering_agent(
+    thread: dict[str, Any], agents: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Who a reply that mentions nobody is for: whoever spoke last in the conversation.
+
+    Saying "and the other one?" into a conversation is addressed to whoever has been
+    answering it, the way it is in any messaging app — a person should not have to name
+    an agent again to keep talking to it. The newest agent turn wins, so a conversation
+    that has been handed from one agent to another follows the hand-off; the message the
+    thread hangs off is the last resort, which is what makes a scheduled run's report
+    resumable. An agent that has since left the room answers for nothing.
+    """
+    here = {agent["id"]: agent for agent in agents}
+    recent = await store.find_many(
+        "messages",
+        {"thread_id": thread["id"], "author_type": "agent"},
+        sort=[("created", -1)],
+        limit=20,
+    )
+    parent = await store.find_one("messages", {"id": thread["parent_message_id"]})
+    if parent and parent["author_type"] == "agent":
+        recent.append(parent)
+    for message in recent:
+        if message["author_id"] in here:
+            return [here[message["author_id"]]]
+    return []
 
 
 async def send_thread_prompt(
@@ -4279,6 +4317,30 @@ async def speaker(
     return None
 
 
+WORKING_REACTION = "\N{EYES}"
+
+
+async def react(message_id: str | None, agent_id: str, *, working: bool) -> None:
+    """Mark the message an agent is working on, and unmark it when the work is over.
+
+    A room dispatches to something that takes minutes to answer, and until it answers
+    there was nothing on the message to say it had been picked up — so a person asks
+    again, or assumes it was missed. The agent puts a mark on what it read, the way
+    somebody in a chat room does, and takes it off when it replies.
+    """
+    if not message_id:
+        return
+    await store.update_where(
+        "messages",
+        {"id": message_id},
+        {
+            ("$addToSet" if working else "$pull"): {
+                f"reactions.{WORKING_REACTION}": agent_id
+            }
+        },
+    )
+
+
 async def dispatch_group_message(
     room: dict[str, Any],
     text: str,
@@ -4290,12 +4352,14 @@ async def dispatch_group_message(
     source_agent_id: str | None,
     thread_id: str | None = None,
     requested_by: str | None = None,
+    message_id: str | None = None,
 ) -> list[str]:
     """Send a room message to the agents it mentions.
 
     `requested_by` is the person whose message started the chain, carried through every
     relay, so an agent's owner can see who set their agent to work. In an organization
     room the agent is also told who is speaking, and whether that is its owner.
+    `message_id` is what was said, so an agent that takes it up can mark it as read.
     """
     if hop > 4:
         return []
@@ -4315,6 +4379,7 @@ async def dispatch_group_message(
                 "id": delivery_id,
                 "room_id": room["id"],
                 "thread_id": thread_id,
+                "message_id": message_id,
                 "user_id": room["user_id"],
                 "requested_by": requested_by,
                 "text": text[:2_000],
@@ -4357,6 +4422,7 @@ async def dispatch_group_message(
         )
         if delivered:
             sent.append(agent["id"])
+            await react(message_id, agent["id"], working=True)
     return sent
 
 
@@ -4365,11 +4431,11 @@ async def post_room_message(
     room_id: str, body: RoomMessage, p: Principal = Depends(principal)
 ):
     room = await visible_room(room_id, p)
-    trace = ident()
+    trace, message_id = ident(), ident()
     await store.insert(
         "messages",
         {
-            "id": ident(),
+            "id": message_id,
             "room_id": room_id,
             "agent_id": None,
             "thread_id": None,
@@ -4390,6 +4456,7 @@ async def post_room_message(
         visited=[],
         source_agent_id=None,
         requested_by=p.user_id,
+        message_id=message_id,
     )
     return {"trace_id": trace, "deliveries": sent}
 
@@ -5199,6 +5266,15 @@ async def agent_socket(ws: WebSocket):
                         message.get("delivery_id", ""),
                         {"status": "queued"},
                     )
+                    refused = await store.find_one(
+                        "chat_deliveries", {"id": message.get("delivery_id", "")}
+                    )
+                    if refused:
+                        # It has not taken this up, so its mark comes off again.
+                        await store.update(
+                            "chat_deliveries", refused["id"], {"status": "busy"}
+                        )
+                        await react(refused.get("message_id"), agent_id, working=False)
                 if kind == "PROMPT_DONE":
                     await store.delete(
                         "prompt_deliveries", message.get("delivery_id", "")
@@ -5272,11 +5348,14 @@ async def agent_socket(ws: WebSocket):
                                         + 1,
                                     },
                                 )
+                        # Whatever it was working on is answered now.
+                        await react(delivery.get("message_id"), agent_id, working=False)
+                        reply_id = ident()
                         if room and final_text and message.get("status") == "completed":
                             await store.insert(
                                 "messages",
                                 {
-                                    "id": ident(),
+                                    "id": reply_id,
                                     "room_id": room["id"],
                                     "agent_id": None,
                                     # A reply lands in the thread it was asked in.
@@ -5306,6 +5385,7 @@ async def agent_socket(ws: WebSocket):
                                 # A hand-off continues the conversation it was made in.
                                 thread_id=delivery.get("thread_id"),
                                 requested_by=delivery.get("requested_by"),
+                                message_id=reply_id,
                             )
                 if kind in {"STATE_APPLIED", "RESOURCE_APPLIED"}:
                     await store.update(

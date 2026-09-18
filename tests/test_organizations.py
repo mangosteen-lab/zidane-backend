@@ -460,6 +460,59 @@ def test_leaving_an_organization_hands_rooms_over_and_takes_agents_out(client) -
     )
 
 
+def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) -> None:
+    """Two things a room needs: an answer to "and the other one?", and a sign of life."""
+    headers, _ = person(client, "rae")
+    room_id = client.get("/api/v1/rooms", headers=headers).json()["items"][0]["room_id"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        agent = register(ws, client, headers, "picker")
+        topic = client.post(
+            f"/api/v1/rooms/{room_id}/topics",
+            headers=headers,
+            json={"text": "@picker which build broke?"},
+        ).json()
+        prompt = agent_receive_type(ws, "PROMPT")
+
+        # Picked up, and said so on the message itself rather than nowhere.
+        opening = client.get(
+            f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+        ).json()["parent"]
+        assert opening["reactions"] == {"👀": [agent]}
+
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "completed",
+                "final_text": "the nightly one.",
+            }
+        )
+        for _ in range(60):
+            conversation = client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()
+            if conversation["items"]:
+                break
+            time.sleep(0.05)
+        # Answered, so the mark comes off.
+        assert conversation["parent"]["reactions"] == {}
+
+        # Nobody is mentioned, and it still reaches the agent that has been answering.
+        reply = client.post(
+            f"/api/v1/threads/{topic['thread_id']}/messages",
+            headers=headers,
+            json={"text": "and the one before it?"},
+        )
+        assert reply.json()["dispatched"] == [agent]
+        agent_receive_type(ws, "PROMPT")
+        marked = client.get(
+            f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+        ).json()["items"]
+        assert marked[-1]["reactions"] == {"👀": [agent]}
+
+
 def test_a_display_name_can_be_changed_and_labels_what_a_person_wrote(client) -> None:
     headers, _ = person(client, "cy")
     assert (
