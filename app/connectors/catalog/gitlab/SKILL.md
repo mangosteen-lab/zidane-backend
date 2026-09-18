@@ -14,10 +14,14 @@ you. Reach for `glab api` when a command does not exist for what you need, and f
 host rather than the URL, so derive it once at the top of any shell work:
 
 ```bash
-export GITLAB_HOST="${GITLAB_URL#https://}"
+export GITLAB_HOST="${GITLAB_URL#*://}"
 ```
 
-Without that, a self-hosted instance is silently treated as gitlab.com and every lookup
+Strip whatever scheme is there, not `https://` specifically — an internal instance often
+serves plain http, and leaving `http://` on the front makes `glab` fail in a way that
+reads as an auth problem.
+
+Without this, a self-hosted instance is silently treated as gitlab.com and every lookup
 returns "404 Project Not Found" for a project that plainly exists.
 
 ## Before you start
@@ -129,14 +133,39 @@ Teach git to fetch those URLs over HTTPS instead, where the token works. `$HOME`
 shared and durable, so this is done once and is there for every later conversation:
 
 ```bash
-HOST="${GITLAB_URL#https://}"
-git config --global --replace-all url."https://oauth2:${GITLAB_TOKEN}@$HOST/".insteadOf "git@$HOST:"
-git config --global --add         url."https://oauth2:${GITLAB_TOKEN}@$HOST/".insteadOf "ssh://git@$HOST/"
+BASE="${GITLAB_URL%/}"
+HOST="${BASE#*://}"
+AUTH="${BASE%%://*}://oauth2:${GITLAB_TOKEN}@$HOST"
+
+git config --global --replace-all url."$AUTH/".insteadOf "git@$HOST:"
+git config --global --add         url."$AUTH/".insteadOf "ssh://git@$HOST/"
 ```
 
+Derive the scheme from `$GITLAB_URL` rather than assuming `https`. A self-hosted
+instance on an internal network often serves plain http, and rewriting to a scheme it
+does not answer on fails as a connection error that looks like the host is down.
+
+**A non-default SSH port needs a rule of its own.** `insteadOf` is a literal prefix
+match, so `ssh://git@host/` does not match `ssh://git@host:22222/` — the URL is left
+alone and the clone fails on the key it was never going to have. When a URL carries an
+explicit port, add that prefix too:
+
+```bash
+PORT=22222   # whatever the URL you were given actually says
+git config --global --add url."$AUTH/".insteadOf "ssh://git@$HOST:$PORT/"
+```
+
+Check your work before blaming the token — this prints the URL git will really use:
+
+```bash
+git ls-remote --get-url "ssh://git@$HOST:$PORT/group/project.git"
+```
+
+If that still comes back as `ssh://`, no rule matched it and no token will help.
+
 `insteadOf` takes more than one value, and plain `git config` **replaces** rather than
-appends — write the second line without `--add` and the first rule is silently gone, so
-`git@host:` URLs go on failing while `git config --get` looks like it worked.
+appends — write the later lines without `--add` and the earlier rules are silently gone,
+so those URLs go on failing while `git config --get` looks like it worked.
 
 This matters most for **submodules**: a `.gitmodules` that pins `git@` URLs cannot be
 edited around, and `git submodule update --init` fails on every one of them until the
@@ -144,7 +173,9 @@ rewrite is in place.
 
 Note that this writes the token into `~/.gitconfig`, which is shared by every session on
 this agent. That is the trade for cloning without a key; do not also print the file, and
-do not copy it into a workspace that might be committed.
+do not copy it into a workspace that might be committed. Where `$GITLAB_URL` is plain
+http, the token also crosses the network in the clear on every fetch — say so once if
+somebody asks you to set this up against an http instance, then do as they ask.
 
 ## Reporting back
 
