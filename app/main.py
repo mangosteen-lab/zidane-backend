@@ -1927,10 +1927,60 @@ async def message_payloads(
         {row["author_id"] for row in rows if row["author_type"] == "user"}
     )
     named = await reaction_names(rows)
+    busy = await working_on(rows)
     return [
-        message_payload(row, names.get(row["author_id"]), threads.get(row["id"]), named)
+        message_payload(
+            row,
+            names.get(row["author_id"]),
+            threads.get(row["id"]),
+            named,
+            busy.get(row["id"], []),
+        )
         for row in rows
     ]
+
+
+async def working_on(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Which agents are still working on these messages, and since when.
+
+    The eyes on a message say somebody has it; this says for how long, which is the
+    question a person actually asks once the wait is longer than a moment. Read from the
+    deliveries rather than from the marks, because a delivery knows when it was sent and
+    is what `PROMPT_DONE` resolves. Bounded by the same window the fleet uses for
+    "working": a delivery left behind by a disconnect is not work in progress.
+    """
+    ids = [row["id"] for row in rows]
+    if not ids:
+        return {}
+    cutoff = now() - WORKING_TTL_SECONDS
+    live = [
+        delivery
+        for collection in ("chat_deliveries", "prompt_deliveries")
+        for delivery in await store.find_many(
+            collection, {"message_id": {"$in": ids}, "status": "sent"}, limit=200
+        )
+        if delivery["created"] > cutoff
+    ]
+    if not live:
+        return {}
+    names = {
+        row["id"]: row["name"]
+        for row in await store.find_many(
+            "agents",
+            {"id": {"$in": sorted({item["agent_id"] for item in live})}},
+            fields=["id", "name"],
+        )
+    }
+    busy: dict[str, list[dict[str, Any]]] = {}
+    for delivery in sorted(live, key=lambda item: item["created"]):
+        busy.setdefault(delivery["message_id"], []).append(
+            {
+                "agent_id": delivery["agent_id"],
+                "name": names.get(delivery["agent_id"], "An agent"),
+                "since": delivery["created"],
+            }
+        )
+    return busy
 
 
 async def reaction_names(rows: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
@@ -1965,6 +2015,7 @@ def message_payload(
     author_name: str | None,
     thread: dict[str, Any] | None,
     named: dict[str, dict[str, str]] | None = None,
+    busy: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "message_id": row["id"],
@@ -1989,6 +2040,9 @@ def message_payload(
             for emoji, people in (row.get("reactions") or {}).items()
             if people
         },
+        # Still being worked on, and since when — what a reader waiting on a long answer
+        # needs that a mark alone cannot say.
+        "working": busy or [],
         # Present only on a message the control plane generated, never on a written one,
         # so a reader can tell an event from something somebody said.
         "kind": row.get("kind"),
@@ -2063,6 +2117,7 @@ async def one_message(message_id: str, p: Principal) -> dict[str, Any]:
         else None,
         thread,
         await reaction_names([row]),
+        (await working_on([row])).get(row["id"], []),
     )
 
 
@@ -2367,6 +2422,7 @@ async def thread_messages(thread_id: str, p: Principal = Depends(principal)):
             else None,
             None,
             await reaction_names([parent]),
+            (await working_on([parent])).get(parent["id"], []),
         )
         if parent
         else None,
@@ -5586,6 +5642,13 @@ async def agent_socket(ws: WebSocket):
             await store.update(
                 "agents", agent_id, {"status": "OFFLINE", "last_seen": now()}
             )
+            # Whatever it was holding, it is not holding now: a mark left by a dropped
+            # connection would otherwise sit on the message until somebody deleted it.
+            for collection in ("chat_deliveries", "prompt_deliveries"):
+                for delivery in await store.find_many(
+                    collection, {"agent_id": agent_id, "status": "sent"}, limit=100
+                ):
+                    await react(delivery.get("message_id"), agent_id, working=False)
             active_auth_flows = await store.find_many(
                 "llm_auth_flows", {"agent_id": agent_id}, limit=20
             )
