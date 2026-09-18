@@ -5460,7 +5460,17 @@ async def list_skill_repository_branches(p: Principal = Depends(principal)):
 async def export_account_to_repository(
     body: SkillPushRequest, p: Principal = Depends(principal)
 ):
-    """Commit the account's skills and config maps onto a branch."""
+    """Commit the account's skills, config maps and knowledge onto a branch.
+
+    Connectors are left out on purpose, and this is the place somebody would add them.
+    The catalog is already how a connector reaches a new account, and what a branch
+    could carry would be inert: a secret exports by name only, so an imported connector
+    would sit permanently `unconfigured` with a health check that never has an answer.
+    The folder would also enumerate every service the account reaches — sites, account
+    emails, credential shapes — on a branch that is shared more widely than the
+    credentials it implies. A connector travels by the catalog, by `account.refresh`,
+    or inside a portable agent archive. See `docs/connectors.md`.
+    """
     row, client = await configured_repository(p.user_id)
     skills = [
         {"id": skill["id"], "name": skill["name"], "content": skill["content"]}
