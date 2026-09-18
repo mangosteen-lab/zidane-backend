@@ -2079,6 +2079,7 @@ async def open_agent_topic(
             "user_id": p.user_id,
             "agent_id": agent_id,
             "thread_id": thread["id"],
+            "message_id": message["id"],
             "text": body.text,
             "profile_id": profile_id,
             "status": "sent",
@@ -2242,6 +2243,7 @@ async def post_thread_message(
             "user_id": p.user_id,
             "agent_id": agent["id"],
             "thread_id": thread_id,
+            "message_id": message_id,
             "text": body.text,
             "profile_id": "",
             "status": "sent",
@@ -2552,6 +2554,7 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
             fail(404, "thread.not_found", "thread not found")
     conversation_id = thread["id"] if thread else agent_id
     profile_id = await prompt_profile_id(row, body.profile_id)
+    asked_id = ident()
     await store.insert(
         "prompt_deliveries",
         {
@@ -2559,6 +2562,7 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
             "user_id": p.user_id,
             "agent_id": agent_id,
             "thread_id": thread["id"] if thread else None,
+            "message_id": asked_id,
             "text": body.text,
             "profile_id": profile_id,
             "status": "sent",
@@ -2576,7 +2580,7 @@ async def prompt(agent_id: str, body: Prompt, p: Principal = Depends(principal))
     await store.insert(
         "messages",
         {
-            "id": ident(),
+            "id": asked_id,
             "agent_id": agent_id,
             "room_id": None,
             "thread_id": thread["id"] if thread else None,
@@ -3984,6 +3988,16 @@ async def get_room(room_id: str, p: Principal = Depends(principal)):
     names = await user_names(set(member_ids) | {agent["user_id"] for agent in agents})
     added = {entry["agent_id"]: entry for entry in room.get("agents", [])}
     online = await online_agent_ids([agent["id"] for agent in agents])
+    # What each person is in the organization, so the room can say who runs it.
+    roles = {
+        row["user_id"]: row["role"]
+        for row in await store.find_many(
+            "org_memberships",
+            {"org_id": room.get("org_id"), "status": "active"},
+            fields=["id", "user_id", "role"],
+        )
+        if room.get("org_id")
+    }
     return {
         **room_payload(room),
         "can_manage": await may_manage_room(room, p),
@@ -3992,6 +4006,7 @@ async def get_room(room_id: str, p: Principal = Depends(principal)):
                 "user_id": user_id,
                 "display_name": names[user_id],
                 "is_owner": user_id == room["user_id"],
+                "role": roles.get(user_id, "member"),
             }
             for user_id in member_ids
         ],
@@ -4318,27 +4333,67 @@ async def speaker(
 
 
 WORKING_REACTION = "\N{EYES}"
+MAX_REACTIONS = 12
 
 
-async def react(message_id: str | None, agent_id: str, *, working: bool) -> None:
-    """Mark the message an agent is working on, and unmark it when the work is over.
+def valid_emoji(value: str) -> str | None:
+    """An emoji, and nothing that could pass for a sentence or a field name.
+
+    A reaction is a map key in MongoDB and a chip in the console, so what is accepted is
+    narrow on purpose: no dots or dollars, which Mongo reads as structure, and no
+    letters, digits or whitespace, which would turn a mark into a label nobody agreed to.
+    """
+    emoji = str(value or "").strip()
+    if not 1 <= len(emoji) <= 8:
+        return None
+    if any(
+        character.isalnum()
+        or character.isspace()
+        or character in ".$"
+        or ord(character) < 0x20
+        for character in emoji
+    ):
+        return None
+    return emoji
+
+
+async def react(
+    message_id: str | None,
+    agent_id: str,
+    *,
+    working: bool,
+    emoji: str = WORKING_REACTION,
+) -> None:
+    """Mark a message, and unmark it.
 
     A room dispatches to something that takes minutes to answer, and until it answers
     there was nothing on the message to say it had been picked up — so a person asks
     again, or assumes it was missed. The agent puts a mark on what it read, the way
-    somebody in a chat room does, and takes it off when it replies.
+    somebody in a chat room does, and takes it off when it replies. The eyes go on with
+    the delivery, without the agent being asked; any other mark is the agent's own doing,
+    and a message takes only so many before it is noise rather than an answer.
     """
     if not message_id:
         return
+    if working:
+        row = await store.find_one("messages", {"id": message_id})
+        marks = (row or {}).get("reactions") or {}
+        if emoji not in marks and len(marks) >= MAX_REACTIONS:
+            return
     await store.update_where(
         "messages",
         {"id": message_id},
-        {
-            ("$addToSet" if working else "$pull"): {
-                f"reactions.{WORKING_REACTION}": agent_id
-            }
-        },
+        {("$addToSet" if working else "$pull"): {f"reactions.{emoji}": agent_id}},
     )
+
+
+async def delivery_message_id(delivery_id: str) -> str | None:
+    """Which message a delivery was answering, whichever kind of delivery it is."""
+    for collection in ("chat_deliveries", "prompt_deliveries"):
+        row = await store.find_one(collection, {"id": delivery_id})
+        if row and row.get("agent_id"):
+            return row.get("message_id")
+    return None
 
 
 async def dispatch_group_message(
@@ -5236,6 +5291,7 @@ async def agent_socket(ws: WebSocket):
                 "PROMPT_EVENT",
                 "PROMPT_DONE",
                 "BUSY",
+                "REACT",
                 "EXPORT_READY",
                 "IMPORT_DONE",
                 "STATE_APPLIED",
@@ -5387,6 +5443,21 @@ async def agent_socket(ws: WebSocket):
                                 requested_by=delivery.get("requested_by"),
                                 message_id=reply_id,
                             )
+                if kind == "REACT":
+                    # The agent marking what it is doing, in its own words: it names the
+                    # delivery it was given, never a message id, so it can only ever
+                    # mark what it was actually asked.
+                    emoji = valid_emoji(message.get("emoji", ""))
+                    marked = await delivery_message_id(
+                        str(message.get("delivery_id", ""))
+                    )
+                    if emoji and marked:
+                        await react(
+                            marked,
+                            agent_id,
+                            working=not message.get("remove"),
+                            emoji=emoji,
+                        )
                 if kind in {"STATE_APPLIED", "RESOURCE_APPLIED"}:
                     await store.update(
                         "agents", agent_id, {"applied": message.get("revision", "")}

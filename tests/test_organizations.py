@@ -480,6 +480,26 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
         ).json()["parent"]
         assert opening["reactions"] == {"👀": [agent]}
 
+        # The agent says what it is doing on the message itself, in its own emoji.
+        ws.send_json(
+            {"type": "REACT", "delivery_id": prompt["delivery_id"], "emoji": "🔨"}
+        )
+        # A word is not a reaction, and neither is a Mongo field path.
+        ws.send_json(
+            {"type": "REACT", "delivery_id": prompt["delivery_id"], "emoji": "working"}
+        )
+        ws.send_json(
+            {"type": "REACT", "delivery_id": prompt["delivery_id"], "emoji": "a.b"}
+        )
+        for _ in range(60):
+            marks = client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()["parent"]["reactions"]
+            if "🔨" in marks:
+                break
+            time.sleep(0.05)
+        assert marks == {"👀": [agent], "🔨": [agent]}
+
         ws.send_json(
             {
                 "type": "PROMPT_DONE",
@@ -496,8 +516,9 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
             if conversation["items"]:
                 break
             time.sleep(0.05)
-        # Answered, so the mark comes off.
-        assert conversation["parent"]["reactions"] == {}
+        # Answered, so the delivery's own mark comes off. What the agent put there is
+        # its own to take off: it said something by leaving it.
+        assert conversation["parent"]["reactions"] == {"🔨": [agent]}
 
         # Nobody is mentioned, and it still reaches the agent that has been answering.
         reply = client.post(
