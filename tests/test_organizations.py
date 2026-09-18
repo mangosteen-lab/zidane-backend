@@ -478,7 +478,9 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
         opening = client.get(
             f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
         ).json()["parent"]
-        assert opening["reactions"] == {"👀": [agent]}
+        assert opening["reactions"] == {
+            "👀": [{"id": agent, "name": "picker", "kind": "agent"}]
+        }
 
         # The agent says what it is doing on the message itself, in its own emoji.
         ws.send_json(
@@ -498,7 +500,10 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
             if "🔨" in marks:
                 break
             time.sleep(0.05)
-        assert marks == {"👀": [agent], "🔨": [agent]}
+        assert marks == {
+            "👀": [{"id": agent, "name": "picker", "kind": "agent"}],
+            "🔨": [{"id": agent, "name": "picker", "kind": "agent"}],
+        }
 
         ws.send_json(
             {
@@ -518,7 +523,9 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
             time.sleep(0.05)
         # Answered, so the delivery's own mark comes off. What the agent put there is
         # its own to take off: it said something by leaving it.
-        assert conversation["parent"]["reactions"] == {"🔨": [agent]}
+        assert conversation["parent"]["reactions"] == {
+            "🔨": [{"id": agent, "name": "picker", "kind": "agent"}]
+        }
 
         # Nobody is mentioned, and it still reaches the agent that has been answering.
         reply = client.post(
@@ -531,7 +538,69 @@ def test_a_reply_reaches_whoever_spoke_last_and_says_it_was_picked_up(client) ->
         marked = client.get(
             f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
         ).json()["items"]
-        assert marked[-1]["reactions"] == {"👀": [agent]}
+        assert marked[-1]["reactions"] == {
+            "👀": [{"id": agent, "name": "picker", "kind": "agent"}]
+        }
+
+
+def test_anybody_who_can_read_a_message_can_react_to_it(client) -> None:
+    """The same marks agents put on their work, from the people in the room."""
+    ada, ada_id = person(client, "ada")
+    bob, bob_id = person(client, "bob")
+    client.post("/api/v1/orgs", headers=ada, json={"name": "Reacting"})
+    join(client, ada, bob, bob_id)
+    room_id = [
+        item["room_id"]
+        for item in client.get("/api/v1/rooms", headers=ada).json()["items"]
+        if item["org_id"]
+    ][0]
+    topic = client.post(
+        f"/api/v1/rooms/{room_id}/topics", headers=ada, json={"text": "ship on Friday?"}
+    ).json()
+
+    marked = client.post(
+        f"/api/v1/messages/{topic['message_id']}/reactions",
+        headers=bob,
+        json={"emoji": "👍"},
+    )
+    assert marked.status_code == 201
+    # Named, so a chip can say who is behind it rather than showing an id.
+    assert marked.json()["reactions"] == {
+        "👍": [{"id": bob_id, "name": "Bob", "kind": "user"}]
+    }
+    # The same emoji from somebody else joins it rather than replacing it.
+    both = client.post(
+        f"/api/v1/messages/{topic['message_id']}/reactions",
+        headers=ada,
+        json={"emoji": "👍"},
+    ).json()["reactions"]["👍"]
+    assert sorted(item["id"] for item in both) == sorted([ada_id, bob_id])
+
+    # A word is not a reaction here either.
+    assert code(
+        client.post(
+            f"/api/v1/messages/{topic['message_id']}/reactions",
+            headers=bob,
+            json={"emoji": "nice"},
+        )
+    ) == ("reaction.invalid")
+
+    # Taking one off takes off your own: Ada's stays where Bob's was.
+    left = client.delete(
+        f"/api/v1/messages/{topic['message_id']}/reactions/%F0%9F%91%8D", headers=bob
+    ).json()["reactions"]
+    assert left == {"👍": [{"id": ada_id, "name": "Ada", "kind": "user"}]}
+
+    # A stranger cannot reach the message at all.
+    eve, _ = person(client, "eve")
+    assert (
+        client.post(
+            f"/api/v1/messages/{topic['message_id']}/reactions",
+            headers=eve,
+            json={"emoji": "👍"},
+        ).status_code
+        == 404
+    )
 
 
 def test_a_display_name_can_be_changed_and_labels_what_a_person_wrote(client) -> None:

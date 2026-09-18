@@ -1926,14 +1926,45 @@ async def message_payloads(
     names = await user_names(
         {row["author_id"] for row in rows if row["author_type"] == "user"}
     )
+    named = await reaction_names(rows)
     return [
-        message_payload(row, names.get(row["author_id"]), threads.get(row["id"]))
+        message_payload(row, names.get(row["author_id"]), threads.get(row["id"]), named)
         for row in rows
     ]
 
 
+async def reaction_names(rows: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    """Who is behind the marks on a set of messages, in two queries for all of them.
+
+    People and agents react to the same message, and an id alone says neither which it
+    is nor what to call it — so the stream resolves them once rather than the browser
+    asking per chip.
+    """
+    ids = {
+        who
+        for row in rows
+        for people in (row.get("reactions") or {}).values()
+        for who in people
+    }
+    if not ids:
+        return {}
+    listed = sorted(ids)
+    agents = await store.find_many(
+        "agents", {"id": {"$in": listed}}, fields=["id", "name"]
+    )
+    users = await store.find_many(
+        "users", {"id": {"$in": listed}}, fields=["id", "email", "display_name"]
+    )
+    known = {row["id"]: {"name": row["name"], "kind": "agent"} for row in agents}
+    known |= {row["id"]: {"name": display_name(row), "kind": "user"} for row in users}
+    return known
+
+
 def message_payload(
-    row: dict[str, Any], author_name: str | None, thread: dict[str, Any] | None
+    row: dict[str, Any],
+    author_name: str | None,
+    thread: dict[str, Any] | None,
+    named: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     return {
         "message_id": row["id"],
@@ -1943,10 +1974,18 @@ def message_payload(
         "author_name": author_name,
         "text": row["text"],
         "created": row["created"],
-        # Who is working on this: an agent marks what it picked up, and clears the mark
-        # when it answers. An emoji with nobody behind it is not drawn at all.
+        # What is on this message: the eyes an agent working on it is given, whatever it
+        # put there itself, and whatever anybody in the room added. Each one names who is
+        # behind it; an emoji with nobody behind it is not drawn at all.
         "reactions": {
-            emoji: people
+            emoji: [
+                {
+                    "id": who,
+                    "name": (named or {}).get(who, {}).get("name", "Somebody"),
+                    "kind": (named or {}).get(who, {}).get("kind", "agent"),
+                }
+                for who in people
+            ]
             for emoji, people in (row.get("reactions") or {}).items()
             if people
         },
@@ -1977,6 +2016,54 @@ async def visible_message(message_id: str, p: Principal) -> dict[str, Any]:
         fail(404, "message.not_found", "message not found")
     owner(agent["user_id"], p)
     return row
+
+
+class ReactionWrite(BaseModel):
+    emoji: str = Field(min_length=1, max_length=8)
+
+
+@app.post("/api/v1/messages/{message_id}/reactions", status_code=201)
+async def add_reaction(
+    message_id: str, body: ReactionWrite, p: Principal = Depends(principal)
+):
+    """React to a message, as anybody who can read it may.
+
+    The same marks agents put on their work: a room is a conversation, and answering
+    "yes, that one" with a tick is how people talk in one. Nobody takes off a mark they
+    did not put on — a reaction is removed by its own author alone.
+    """
+    message = await visible_message(message_id, p)
+    emoji = valid_emoji(body.emoji)
+    if not emoji:
+        fail(400, "reaction.invalid", "a reaction is one emoji")
+    marks = message.get("reactions") or {}
+    if emoji not in marks and len(marks) >= MAX_REACTIONS:
+        fail(409, "reaction.too_many", "this message has all the reactions it can hold")
+    await react(message_id, p.user_id, working=True, emoji=emoji)
+    return await one_message(message_id, p)
+
+
+@app.delete("/api/v1/messages/{message_id}/reactions/{emoji}")
+async def remove_reaction(
+    message_id: str, emoji: str, p: Principal = Depends(principal)
+):
+    await visible_message(message_id, p)
+    await react(message_id, p.user_id, working=False, emoji=emoji)
+    return await one_message(message_id, p)
+
+
+async def one_message(message_id: str, p: Principal) -> dict[str, Any]:
+    """One message as its stream reads it, so a reaction answers with what to draw."""
+    row = await store.find_one("messages", {"id": message_id})
+    thread = await store.find_one("threads", {"parent_message_id": message_id})
+    return message_payload(
+        row,
+        (await user_names({row["author_id"]})).get(row["author_id"])
+        if row["author_type"] == "user"
+        else None,
+        thread,
+        await reaction_names([row]),
+    )
 
 
 @app.post("/api/v1/messages/{message_id}/threads", status_code=201)
@@ -2279,6 +2366,7 @@ async def thread_messages(thread_id: str, p: Principal = Depends(principal)):
             if parent["author_type"] == "user"
             else None,
             None,
+            await reaction_names([parent]),
         )
         if parent
         else None,
