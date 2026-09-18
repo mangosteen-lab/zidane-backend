@@ -2752,3 +2752,237 @@ def test_a_room_is_deleted_with_everything_said_in_it(client) -> None:
         "/api/v1/rooms", headers=headers, json={"name": "private"}
     ).json()["room_id"]
     assert client.delete(f"/api/v1/rooms/{other}", headers=stranger).status_code == 404
+
+
+def test_a_connector_relays_to_the_agent_and_never_stores_its_values(client) -> None:
+    """Connector CRUD is a relay, like agent skills and config maps — not a copy."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "connector@example.test", "password": "connector-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "connector"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-connector",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {
+                    "agent_storage": {"version": 7, "resources": ["connectors"]}
+                },
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/connectors",
+                headers=headers,
+                json={
+                    "name": "jira",
+                    "content": "---\nname: jira\ndescription: Issues.\n---\n# Jira\n",
+                    "title": "Jira",
+                    "normal_values": {"JIRA_SITE": "https://acme.atlassian.net"},
+                    "secret_values": ["JIRA_TOKEN"],
+                    "secret_entries": {"JIRA_TOKEN": "atl-secret-value"},
+                    "verify": {
+                        "http": {"url": "${JIRA_SITE}/rest/api/3/myself"},
+                        "interval_minutes": 360,
+                    },
+                },
+            )
+            asked = agent_receive_type(ws, "AGENT_DATA")
+            assert asked["operation"] == "connector.create"
+            # The value crosses the authenticated channel once, on its way to the agent.
+            assert asked["secret_entries"] == {"JIRA_TOKEN": "atl-secret-value"}
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": asked["request_id"],
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "connector_id": "jira",
+                            "name": "jira",
+                            "title": "Jira",
+                            # The agent answers with names, never values.
+                            "secret_values": [{"key": "JIRA_TOKEN", "resolved": True}],
+                            "status": {
+                                "state": "unconfigured",
+                                "detail": "never checked",
+                            },
+                        }
+                    },
+                }
+            )
+            created = pending.result(timeout=5)
+        assert created.status_code == 201
+        assert created.json()["secret_values"] == [
+            {"key": "JIRA_TOKEN", "resolved": True}
+        ]
+        assert "atl-secret-value" not in created.text
+
+        # Verifying asks the agent to check its own credential; the backend never
+        # touches the remote service.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/connectors/jira/verify",
+                headers=headers,
+            )
+            asked = agent_receive_type(ws, "AGENT_DATA")
+            assert asked["operation"] == "connector.verify"
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": asked["request_id"],
+                    "ok": True,
+                    "result": {
+                        "item": {
+                            "connector_id": "jira",
+                            "name": "jira",
+                            "status": {"state": "pass", "status_code": 200},
+                        }
+                    },
+                }
+            )
+            checked = pending.result(timeout=5)
+        assert checked.status_code == 200
+        assert checked.json()["status"]["state"] == "pass"
+
+
+def test_an_agent_older_than_connectors_is_told_to_upgrade(client) -> None:
+    """A version 6 agent has no connector store; say so rather than relaying into a void."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "oldagent@example.test", "password": "old-agent-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "old"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-old",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 6, "resources": []}},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        refused = client.get(f"/api/v1/agents/{agent_id}/connectors", headers=headers)
+        assert refused.status_code == 409
+        assert (
+            refused.json()["detail"]["error"]["code"] == "agent.storage_not_supported"
+        )
+
+
+def test_a_lapsed_connector_becomes_an_event_on_the_agents_stream(client) -> None:
+    """The agent owns the timer; the control plane records only what changed."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "lapsed@example.test", "password": "lapsed-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "lapsed"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-lapsed",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 7, "resources": []}},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        ws.send_json(
+            {
+                "type": "CONNECTOR_STATUS",
+                "connector": "jira",
+                "title": "Jira",
+                "transition": "failed",
+                "state": "fail",
+                "previous_state": "pass",
+                "detail": "expected 200, got 401 from acme.atlassian.net",
+                "status_code": 401,
+                "checked_at": "2026-09-18T09:00:00.000Z",
+            }
+        )
+        for _ in range(40):
+            stream = client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+            if stream:
+                break
+            time.sleep(0.05)
+
+        # An event card, not speech: the same path a scheduled run's report takes.
+        assert len(stream) == 1
+        assert stream[0]["kind"] == "connector_status"
+        assert stream[0]["outcome"] == "error"
+        assert stream[0]["subject"] == "Jira"
+        assert "401" in stream[0]["text"]
+        # No thread: a broken token is not a conversation to resume.
+        assert stream[0]["thread"] is None
+
+        # Redelivered after a reconnect, the same check must not post a second card.
+        ws.send_json(
+            {
+                "type": "CONNECTOR_STATUS",
+                "connector": "jira",
+                "title": "Jira",
+                "transition": "failed",
+                "state": "fail",
+                "previous_state": "pass",
+                "detail": "expected 200, got 401 from acme.atlassian.net",
+                "status_code": 401,
+                "checked_at": "2026-09-18T09:00:00.000Z",
+            }
+        )
+        # Recovery is its own event, so the rail stops showing a problem that is fixed.
+        ws.send_json(
+            {
+                "type": "CONNECTOR_STATUS",
+                "connector": "jira",
+                "title": "Jira",
+                "transition": "recovered",
+                "state": "pass",
+                "previous_state": "fail",
+                "detail": "200 from acme.atlassian.net",
+                "status_code": 200,
+                "checked_at": "2026-09-18T15:00:00.000Z",
+            }
+        )
+        for _ in range(40):
+            stream = client.get(
+                f"/api/v1/agents/{agent_id}/messages", headers=headers
+            ).json()["items"]
+            if len(stream) > 1:
+                break
+            time.sleep(0.05)
+        assert len(stream) == 2
+        assert stream[1]["outcome"] == "success"
+        assert "working again" in stream[1]["text"]

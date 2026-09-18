@@ -588,6 +588,26 @@ class AgentConfigWrite(BaseModel):
     secret_entries: dict[str, str | None] = Field(default_factory=dict, max_length=500)
 
 
+class AgentConnectorWrite(BaseModel):
+    """A skill and a config map in one folder, plus a health check and an expiry.
+
+    `content` is the connector's `SKILL.md`; the agent stamps its identity into the
+    frontmatter on every write, as it does for a skill. `verify` and `expires` are
+    passed through as the agent declares them — the control plane runs neither, and
+    never sees a value: `secret_entries` crosses once and is stored nowhere here.
+    """
+
+    name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+    content: str = Field(min_length=1, max_length=1_000_000)
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    normal_values: dict[str, str] = Field(default_factory=dict, max_length=100)
+    secret_values: list[str] = Field(default_factory=list, max_length=100)
+    secret_entries: dict[str, str | None] = Field(default_factory=dict, max_length=100)
+    verify: dict[str, Any] | None = None
+    expires: dict[str, Any] | None = None
+
+
 class LLMProfileWrite(BaseModel):
     """Relayed verbatim to the agent, which owns and validates the real record.
 
@@ -2585,6 +2605,70 @@ def spoken_duration(ms: Any) -> str:
     return f"{value // 60_000}m {round((value % 60_000) / 1000)}s"
 
 
+CONNECTOR_DETAIL_LIMIT = 2_000
+
+
+async def record_connector_status(agent_id: str, message: dict[str, Any]) -> None:
+    """Turn a connector's health-check transition into an event on the agent's stream.
+
+    The agent owns the timer and the probe, so this is the one moment a lapsed
+    credential becomes visible to a person. It is recorded as a message carrying a
+    `kind`, which the console already renders as a card rather than as speech — the same
+    path a scheduled run's report takes. No notification system, and still no scheduler
+    on this side.
+
+    Unlike a task report there is no thread: a broken token is not a conversation to
+    resume. The owner reads the card, fixes the credential, and the next check clears it
+    with a second card.
+    """
+    agent = await store.find_one("agents", {"id": agent_id})
+    connector = str(message.get("connector", ""))[:120]
+    transition = str(message.get("transition", ""))
+    if not agent or not connector or transition not in {"failed", "recovered"}:
+        return
+    checked_at = str(message.get("checked_at", ""))[:64]
+    # Idempotent on the check that produced it: a frame redelivered after a reconnect
+    # must not post the same card twice.
+    event_key = f"{connector}:{checked_at}"
+    if await store.find_one(
+        "messages", {"agent_id": agent_id, "event_key": event_key, "room_id": None}
+    ):
+        return
+    failed = transition == "failed"
+    title = str(message.get("title") or connector)[:120]
+    detail = str(message.get("detail", ""))[:CONNECTOR_DETAIL_LIMIT].strip()
+    if failed:
+        headline = f"The {title} connector stopped working."
+        body = (
+            f"{detail}\n\nUntil it is fixed, anything that needs {title} will fail."
+            if detail
+            else f"Until it is fixed, anything that needs {title} will fail."
+        )
+    else:
+        headline = f"The {title} connector is working again."
+        body = detail
+    await store.insert(
+        "messages",
+        {
+            "id": ident(),
+            "agent_id": agent_id,
+            "room_id": None,
+            "thread_id": None,
+            "author_type": "agent",
+            "author_id": agent_id,
+            "text": f"{headline}\n\n{body}".strip(),
+            # Additive, like `task_report`: an ordinary message carries no kind, and a
+            # reader should not have to infer the type from the prose.
+            "kind": "connector_status",
+            "outcome": "error" if failed else "success",
+            "subject": title,
+            "duration": "",
+            "event_key": event_key,
+            "created": now(),
+        },
+    )
+
+
 async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
     """Turn a finished scheduled run into a direct message with a resumable thread.
 
@@ -3186,6 +3270,107 @@ async def delete_agent_config_map(
     if not result.get("deleted"):
         fail(404, "agent.config_not_found", "agent configuration not found")
     return {"deleted": True}
+
+
+CONNECTOR_VERSION = 7
+
+
+@app.get("/api/v1/agents/{agent_id}/connectors")
+async def list_agent_connectors(agent_id: str, p: Principal = Depends(principal)):
+    """Agent-owned like skills and config maps: a relay, not a copy.
+
+    The credential is on the agent and so is the health check that proves it works, so
+    the last result is read live rather than persisted here — the control plane has
+    nothing durable to say about a connector it has never used.
+    """
+    return await agent_storage_request(
+        agent_id, p, "connector.list", min_version=CONNECTOR_VERSION
+    )
+
+
+@app.get("/api/v1/agents/{agent_id}/connectors/{connector_id}")
+async def get_agent_connector(
+    agent_id: str, connector_id: str, p: Principal = Depends(principal)
+):
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "connector.get",
+            min_version=CONNECTOR_VERSION,
+            connector_id=connector_id,
+        )
+    )
+
+
+@app.post("/api/v1/agents/{agent_id}/connectors", status_code=201)
+async def create_agent_connector(
+    agent_id: str, body: AgentConnectorWrite, p: Principal = Depends(principal)
+):
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "connector.create",
+            min_version=CONNECTOR_VERSION,
+            **body.model_dump(),
+        )
+    )
+
+
+@app.put("/api/v1/agents/{agent_id}/connectors/{connector_id}")
+async def update_agent_connector(
+    agent_id: str,
+    connector_id: str,
+    body: AgentConnectorWrite,
+    p: Principal = Depends(principal),
+):
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "connector.update",
+            min_version=CONNECTOR_VERSION,
+            connector_id=connector_id,
+            **body.model_dump(),
+        )
+    )
+
+
+@app.delete("/api/v1/agents/{agent_id}/connectors/{connector_id}")
+async def delete_agent_connector(
+    agent_id: str, connector_id: str, p: Principal = Depends(principal)
+):
+    result = await agent_storage_request(
+        agent_id,
+        p,
+        "connector.delete",
+        min_version=CONNECTOR_VERSION,
+        connector_id=connector_id,
+    )
+    if not result.get("deleted"):
+        fail(404, "agent.connector_not_found", "connector not found")
+    return {"deleted": True}
+
+
+@app.post("/api/v1/agents/{agent_id}/connectors/{connector_id}/verify")
+async def verify_agent_connector(
+    agent_id: str, connector_id: str, p: Principal = Depends(principal)
+):
+    """Run this connector's health check now and answer with what it said.
+
+    The backend never talks to the remote service: it asks the agent holding the
+    credential to check its own, and the agent redacts the result before it leaves.
+    """
+    return agent_storage_item(
+        await agent_storage_request(
+            agent_id,
+            p,
+            "connector.verify",
+            min_version=CONNECTOR_VERSION,
+            connector_id=connector_id,
+        )
+    )
 
 
 @app.get("/api/v1/agents/{agent_id}/crontab")
@@ -5446,6 +5631,7 @@ async def agent_socket(ws: WebSocket):
                 "THREAD_COMPACT_FAILED",
                 "THREAD_DELETED",
                 "TASK_REPORT",
+                "CONNECTOR_STATUS",
                 "AGENT_INFO_APPLIED",
                 "AGENT_INFO_REJECTED",
             }:
@@ -5608,6 +5794,8 @@ async def agent_socket(ws: WebSocket):
                     )
                 if kind == "TASK_REPORT":
                     await record_task_report(agent_id, message)
+                if kind == "CONNECTOR_STATUS":
+                    await record_connector_status(agent_id, message)
                 if kind == "THREAD_COMPACTED":
                     thread_row = await store.find_one(
                         "threads", {"id": message.get("conversation_id", "")}

@@ -1,0 +1,52 @@
+{
+  "template": "http-bearer",
+  "version": "2026.09",
+  "title": "HTTP API (bearer token)",
+  "description": "A generic starting point for any internal or third-party API that authenticates with a bearer token. Rename it after the service and fill in its real endpoints.",
+  "inputs": [
+    {
+      "key": "API_BASE_URL",
+      "label": "Base URL",
+      "required": true,
+      "example": "https://api.example.com",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$",
+      "help": "Everything before the path, with no trailing slash. Must be https: a bearer token sent over plain http is readable in transit."
+    },
+    {
+      "key": "API_TOKEN",
+      "label": "Bearer token",
+      "secret": true,
+      "required": true,
+      "help": "Whatever this service calls an API key, access token, or personal token. It is sent as `Authorization: Bearer <token>`."
+    },
+    {
+      "key": "API_VERIFY_PATH",
+      "label": "Health-check path",
+      "required": true,
+      "default": "/",
+      "example": "/v1/me",
+      "pattern": "^/",
+      "help": "A read-only endpoint that returns 200 when the token is valid — often /me, /user, /v1/ping or /healthz. The agent calls this on a timer to notice a revoked or expired token before somebody depends on it."
+    }
+  ],
+  "verify": {
+    "http": {
+      "method": "GET",
+      "url": "${API_BASE_URL}${API_VERIFY_PATH}",
+      "auth": { "type": "bearer", "token": "${API_TOKEN}" },
+      "headers": { "Accept": "application/json" },
+      "expect_status": 200,
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Optional. Set it if this service issues tokens with a known expiry."
+  },
+  "requires": {
+    "commands": ["curl", "jq"]
+  }
+}

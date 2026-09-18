@@ -1,0 +1,55 @@
+{
+  "template": "jira",
+  "version": "2026.09",
+  "title": "Jira",
+  "description": "Search, read, comment on, create and transition Jira issues.",
+  "inputs": [
+    {
+      "key": "JIRA_SITE",
+      "label": "Site URL",
+      "required": true,
+      "example": "https://acme.atlassian.net",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
+      "help": "The base URL only — no trailing slash, and no /jira or /browse suffix. The connector adds the API path itself."
+    },
+    {
+      "key": "JIRA_EMAIL",
+      "label": "Account email",
+      "required": true,
+      "example": "you@acme.com",
+      "pattern": "^[^@\\s]+@[^@\\s]+$",
+      "help": "The Atlassian account the token belongs to. Agents act as this person, and their permissions are the ceiling on what an agent can do."
+    },
+    {
+      "key": "JIRA_TOKEN",
+      "label": "API token",
+      "secret": true,
+      "required": true,
+      "help": "Atlassian → Account settings → Security → Create and manage API tokens → Create API token. Copy it immediately; it is shown once. If you also add the Confluence connector, the same token works there and is entered separately."
+    }
+  ],
+  "verify": {
+    "http": {
+      "method": "GET",
+      "url": "${JIRA_SITE}/rest/api/3/myself",
+      "auth": {
+        "type": "basic",
+        "username": "${JIRA_EMAIL}",
+        "password": "${JIRA_TOKEN}"
+      },
+      "headers": { "Accept": "application/json" },
+      "expect_status": 200,
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Atlassian API tokens carry an expiry date chosen when the token is created. Copy it here so the agent can warn before it lapses."
+  },
+  "requires": {
+    "commands": ["curl", "jq"]
+  }
+}

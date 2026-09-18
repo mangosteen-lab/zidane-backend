@@ -1,0 +1,41 @@
+{
+  "template": "github",
+  "version": "2026.09",
+  "title": "GitHub",
+  "description": "Issues, pull requests, reviews, releases and Actions runs through the gh CLI.",
+  "inputs": [
+    {
+      "key": "GH_TOKEN",
+      "label": "Personal access token",
+      "secret": true,
+      "required": true,
+      "help": "GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens. Grant the repositories this agent should reach, with Contents: Read, Issues: Read and write, and Pull requests: Read and write. A classic token needs the `repo` scope.",
+      "pattern": "^(gh[ps]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})$"
+    },
+    {
+      "key": "GH_HOST",
+      "label": "GitHub host",
+      "required": false,
+      "default": "github.com",
+      "example": "github.example.com",
+      "help": "Leave as github.com unless this is GitHub Enterprise Server."
+    }
+  ],
+  "verify": {
+    "shell": {
+      "command": "gh auth status",
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 720
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Fine-grained tokens expire. Copy the expiry date GitHub showed when the token was created."
+  },
+  "requires": {
+    "commands": ["gh"],
+    "install": "The gh CLI is expected on PATH. If it is missing, an agent can install it unprivileged into ~/.local/bin, which persists across conversations."
+  }
+}

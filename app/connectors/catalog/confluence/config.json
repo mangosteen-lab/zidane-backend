@@ -1,0 +1,64 @@
+{
+  "template": "confluence",
+  "version": "2026.09",
+  "title": "Confluence",
+  "description": "Search, read, create and update Confluence pages. Separate from Jira: the two often live on different deployments, and an agent that should read the wiki need not reach the issue tracker.",
+  "inputs": [
+    {
+      "key": "CONFLUENCE_SITE",
+      "label": "Site URL",
+      "required": true,
+      "example": "https://acme.atlassian.net",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
+      "help": "The base URL only — no trailing slash and no /wiki suffix; that belongs in the context path below. On Data Center this is your own host, such as https://wiki.acme.com."
+    },
+    {
+      "key": "CONFLUENCE_CONTEXT_PATH",
+      "label": "Context path",
+      "required": false,
+      "default": "/wiki",
+      "example": "/wiki",
+      "pattern": "^(/[A-Za-z0-9._~-]+)*$",
+      "help": "Atlassian Cloud serves Confluence under /wiki. Data Center usually serves it at the root — clear this field if so. A 404 on every call with an otherwise valid token means this is wrong."
+    },
+    {
+      "key": "CONFLUENCE_EMAIL",
+      "label": "Account email",
+      "required": true,
+      "example": "you@acme.com",
+      "pattern": "^[^@\\s]+@[^@\\s]+$",
+      "help": "The Atlassian account the token belongs to. Agents act as this person, and their space permissions are the ceiling on what an agent can read or write."
+    },
+    {
+      "key": "CONFLUENCE_TOKEN",
+      "label": "API token",
+      "secret": true,
+      "required": true,
+      "help": "Cloud: Atlassian → Account settings → Security → Create and manage API tokens. If you also use the Jira connector on the same site, this is the same token, entered separately so the two connectors stay independent. Data Center issues personal access tokens instead, which are sent as a bearer token — edit this connector's verify block and SKILL.md to suit."
+    }
+  ],
+  "verify": {
+    "http": {
+      "method": "GET",
+      "url": "${CONFLUENCE_SITE}${CONFLUENCE_CONTEXT_PATH}/rest/api/user/current",
+      "auth": {
+        "type": "basic",
+        "username": "${CONFLUENCE_EMAIL}",
+        "password": "${CONFLUENCE_TOKEN}"
+      },
+      "headers": { "Accept": "application/json" },
+      "expect_status": 200,
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Atlassian API tokens carry an expiry date chosen when the token is created. Copy it here so the agent can warn before it lapses."
+  },
+  "requires": {
+    "commands": ["curl", "jq"]
+  }
+}
