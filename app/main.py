@@ -2657,6 +2657,7 @@ KNOWN_AGENT_FRAMES = frozenset(
         "THREAD_DELETE_FAILED",
         "TASK_REPORT",
         "CONNECTOR_STATUS",
+        "ACCOUNT_SYNC_REQUEST",
         "AGENT_INFO_APPLIED",
         "AGENT_INFO_REJECTED",
     }
@@ -4485,17 +4486,18 @@ async def sync_agent(
     return {"revision": revision, "status": "pending"}
 
 
-@app.post("/api/v1/agents/{agent_id}/account-sync")
-async def resync_account_resources(agent_id: str, p: Principal = Depends(principal)):
-    """Refresh this agent's imported copies against the account resources it can see.
+async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[dict]]:
+    """Everything the account shares with this agent, ready to hand over.
 
-    Copies whose source is no longer shared with the agent are removed from it, so
-    revoking visibility actually takes the value off the agent's disk. Resources the
-    agent has never imported are left alone; importing stays an explicit choice.
+    Split out from the route because the agent asks for this itself, on its own timer —
+    see the `ACCOUNT_SYNC_REQUEST` frame. Both paths must send exactly the same thing,
+    or a scheduled sync and a clicked one would disagree.
+
+    Secret values are decrypted here and nowhere else, for the authenticated agent
+    channel alone. The caller is responsible for clearing them afterwards.
     """
-    await owned_agent(agent_id, p)
     skills, configs, knowledge, connectors = [], [], [], []
-    for row in await store.find_many("skills", {"user_id": p.user_id}):
+    for row in await store.find_many("skills", {"user_id": user_id}):
         if visible_to_agent(row, agent_id):
             skills.append(
                 {
@@ -4506,7 +4508,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     ),
                 }
             )
-    for row in await store.find_many("config_maps", {"user_id": p.user_id}):
+    for row in await store.find_many("config_maps", {"user_id": user_id}):
         if visible_to_agent(row, agent_id):
             configs.append(
                 {
@@ -4519,7 +4521,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     "secret_entries": decrypt_secret_values(row),
                 }
             )
-    for row in await store.find_many("connectors", {"user_id": p.user_id}):
+    for row in await store.find_many("connectors", {"user_id": user_id}):
         if visible_to_agent(row, agent_id):
             connectors.append(
                 {
@@ -4538,11 +4540,11 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                 }
             )
     assets: dict[str, list[dict[str, str]]] = {}
-    for row in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
-        assets.setdefault(row["knowledge_id"], []).append(
-            {"name": row["name"], "data": row["data"]}
+    for asset in await store.find_many("knowledge_assets", {"user_id": user_id}):
+        assets.setdefault(asset["knowledge_id"], []).append(
+            {"name": asset["name"], "data": asset["data"]}
         )
-    for row in await store.find_many("knowledge", {"user_id": p.user_id}):
+    for row in await store.find_many("knowledge", {"user_id": user_id}):
         if visible_to_agent(row, agent_id):
             knowledge.append(
                 {
@@ -4555,7 +4557,60 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     "assets": assets.get(row["id"], []),
                 }
             )
-    payload = {"k": skills, "c": configs, "n": knowledge, "x": connectors}
+    return {
+        "skills": skills,
+        "configs": configs,
+        "knowledge": knowledge,
+        "connectors": connectors,
+    }
+
+
+# Strong references to in-flight syncs: a bare `create_task` may be garbage collected
+# mid-flight, which loses the sync and the log line that would have explained it.
+_syncs: set[asyncio.Task[Any]] = set()
+
+
+def push_account_resources(agent_id: str) -> None:
+    """Send this agent what the account shares with it, without blocking the caller."""
+
+    async def run() -> None:
+        agent = await store.find_one("agents", {"id": agent_id})
+        if not agent:
+            return
+        payload = await account_resources_for(agent["user_id"], agent_id)
+        if len(json.dumps(payload).encode()) > 1_500_000:
+            log.warning("account resources too large to sync to agent %s", agent_id)
+            return
+        try:
+            await plane.request(
+                agent_id, "AGENT_DATA", operation="account.refresh", **payload
+            )
+        except Exception as error:  # noqa: BLE001
+            log.warning("account sync to %s failed: %s", agent_id, error)
+        finally:
+            forget_secret_entries(payload)
+
+    task = asyncio.create_task(run())
+    _syncs.add(task)
+    task.add_done_callback(_syncs.discard)
+
+
+def forget_secret_entries(payload: dict[str, list[dict]]) -> None:
+    """Drop the plaintext once it has crossed the channel it was decrypted for."""
+    for item in (*payload["configs"], *payload["connectors"]):
+        item["secret_entries"] = {}
+
+
+@app.post("/api/v1/agents/{agent_id}/account-sync")
+async def resync_account_resources(agent_id: str, p: Principal = Depends(principal)):
+    """Refresh this agent's imported copies against the account resources it can see.
+
+    Copies whose source is no longer shared with the agent are removed from it, so
+    revoking visibility actually takes the value off the agent's disk. Resources the
+    agent has never imported are left alone; importing stays an explicit choice.
+    """
+    await owned_agent(agent_id, p)
+    payload = await account_resources_for(p.user_id, agent_id)
     if len(json.dumps(payload).encode()) > 1_500_000:
         fail(
             413,
@@ -4563,19 +4618,9 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
             "the account resources shared with this agent are too large to sync",
         )
     try:
-        return await agent_storage_request(
-            agent_id,
-            p,
-            "account.refresh",
-            skills=skills,
-            configs=configs,
-            knowledge=knowledge,
-            connectors=connectors,
-        )
+        return await agent_storage_request(agent_id, p, "account.refresh", **payload)
     finally:
-        # The plaintext existed only to cross the agent channel; drop it either way.
-        for item in (*configs, *connectors):
-            item["secret_entries"] = {}
+        forget_secret_entries(payload)
 
 
 async def visible_rooms(user_id: str) -> list[dict[str, Any]]:
@@ -5884,6 +5929,14 @@ async def agent_socket(ws: WebSocket):
             )
             if kind in {"MEMORY_RESULT", "AGENT_DATA_RESULT"}:
                 await plane.resolve_or_forward(agent_id, message)
+                continue
+            if kind == "ACCOUNT_SYNC_REQUEST":
+                # Spawned, never awaited. This runs *inside* the receive loop for this
+                # socket, and `account.refresh` is an RPC answered by the same socket —
+                # awaiting it here means the loop cannot read the reply it is waiting
+                # for, and the sync deadlocks until the 15s timeout while every later
+                # frame queues behind it.
+                push_account_resources(agent_id)
                 continue
             if kind == "PONG":
                 plane.last_pong[agent_id] = seen_at

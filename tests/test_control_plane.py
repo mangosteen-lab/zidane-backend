@@ -3205,3 +3205,149 @@ def test_account_connectors_sync_to_the_agents_that_may_see_them(client) -> None
         assert readback.json()["secret_values"] == [
             {"key": "WIKI_TOKEN", "configured": True}
         ]
+
+
+def test_an_agent_asks_for_its_account_resources_and_the_server_answers(client) -> None:
+    """The timer is the agent's. The control plane still schedules nothing."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "autosync@example.test", "password": "auto-sync-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "autosync"}
+    ).json()["api_key"]
+
+    client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={
+            "name": "runbook",
+            "content": "---\nname: runbook\ndescription: What to do.\n---\n",
+            "visibility": "all",
+        },
+    )
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-autosync",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 7, "resources": []}},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        # The agent asks. Nothing on the server was waiting for a clock.
+        ws.send_json({"type": "ACCOUNT_SYNC_REQUEST", "reason": "timer"})
+        asked = agent_receive_type(ws, "AGENT_DATA")
+        assert asked["operation"] == "account.refresh"
+        assert [item["name"] for item in asked["skills"]] == ["runbook"]
+        # Every kind travels, not only the one that prompted the ask.
+        assert asked["configs"] == []
+        assert asked["connectors"] == []
+        assert asked["knowledge"] == []
+        ws.send_json(
+            {
+                "type": "AGENT_DATA_RESULT",
+                "request_id": asked["request_id"],
+                "ok": True,
+                "result": {"skills": {"created": 1, "updated": 0, "removed": 0}},
+            }
+        )
+
+        # Asking again is cheap and idempotent — the agent may ask whenever it likes.
+        ws.send_json({"type": "ACCOUNT_SYNC_REQUEST", "reason": "reconnect"})
+        again = agent_receive_type(ws, "AGENT_DATA")
+        assert again["operation"] == "account.refresh"
+        assert again["request_id"] != asked["request_id"]
+        ws.send_json(
+            {
+                "type": "AGENT_DATA_RESULT",
+                "request_id": again["request_id"],
+                "ok": True,
+                "result": {},
+            }
+        )
+
+
+def test_a_sync_request_carries_what_that_agent_may_see_and_no_more(client) -> None:
+    """The frame path and the clicked route must not disagree about visibility."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "syncscope@example.test", "password": "sync-scope-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "scoped"}
+    ).json()["api_key"]
+
+    client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={
+            "name": "hidden",
+            "content": "---\nname: hidden\ndescription: Not for you.\n---\n",
+            "visibility": "none",
+        },
+    )
+    client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={
+            "name": "shared",
+            "content": "---\nname: shared\ndescription: For everyone.\n---\n",
+            "visibility": "all",
+        },
+    )
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-scoped",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 7, "resources": []}},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        ws.send_json({"type": "ACCOUNT_SYNC_REQUEST", "reason": "timer"})
+        asked = agent_receive_type(ws, "AGENT_DATA")
+        assert [item["name"] for item in asked["skills"]] == ["shared"]
+        ws.send_json(
+            {
+                "type": "AGENT_DATA_RESULT",
+                "request_id": asked["request_id"],
+                "ok": True,
+                "result": {},
+            }
+        )
+
+        # And the clicked route sends exactly the same thing, from the same builder.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            clicked = agent_receive_type(ws, "AGENT_DATA")
+            assert [item["name"] for item in clicked["skills"]] == ["shared"]
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": clicked["request_id"],
+                    "ok": True,
+                    "result": {},
+                }
+            )
+            assert pending.result(timeout=5).status_code == 200
