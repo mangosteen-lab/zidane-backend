@@ -3367,3 +3367,92 @@ def test_a_sync_request_carries_what_that_agent_may_see_and_no_more(client) -> N
                 }
             )
             assert pending.result(timeout=5).status_code == 200
+
+
+def test_a_template_with_a_name_token_can_be_added_more_than_once(client) -> None:
+    """Two git-ssh connectors, two hosts, two sets of value names that cannot collide."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "twossh@example.test", "password": "two-ssh-pass-1"},
+        ).json()["access_token"]
+    }
+
+    template = client.get("/api/v1/connector-catalog/git-ssh", headers=headers).json()
+    # The template declares placeholders, not fixed names — that is what lets it be
+    # instantiated per host.
+    assert {declared["key"] for declared in template["inputs"]} == {
+        "GIT_{NAME}_HOST",
+        "GIT_{NAME}_PORT",
+        "GIT_{NAME}_USER",
+        "GIT_{NAME}_KEY",
+        "GIT_{NAME}_KNOWN_HOSTS",
+    }
+    assert template["verify_kind"] == "shell"
+
+    def add(name: str, host: str, port: str) -> dict:
+        response = client.post(
+            "/api/v1/connectors/from-template",
+            headers=headers,
+            json={
+                "template": "git-ssh",
+                "name": name,
+                "values": {
+                    "GIT_{NAME}_HOST": host,
+                    "GIT_{NAME}_PORT": port,
+                    "GIT_{NAME}_KEY": f"-----BEGIN OPENSSH PRIVATE KEY-----\nkey-for-{name}\n-----END OPENSSH PRIVATE KEY-----\n",
+                },
+            },
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    labs = add("labs", "tec-l-1203160.labs.microstrategy.com", "22222")
+    other = add("bitbucket", "git.example.com", "7999")
+
+    # Each instance owns value names of its own, derived from its connector name.
+    assert (
+        labs["normal_values"]["GIT_LABS_HOST"] == "tec-l-1203160.labs.microstrategy.com"
+    )
+    assert labs["normal_values"]["GIT_LABS_PORT"] == "22222"
+    assert labs["secret_values"] == [{"key": "GIT_LABS_KEY", "configured": True}]
+    assert other["normal_values"]["GIT_BITBUCKET_HOST"] == "git.example.com"
+    assert other["secret_values"] == [{"key": "GIT_BITBUCKET_KEY", "configured": True}]
+
+    # Nothing is shared, so the one-owner-per-value rule on the agent is never tripped.
+    assert not set(labs["normal_values"]) & set(other["normal_values"])
+
+    # The health check and the instructions name the variables that exist, not the
+    # placeholder — an agent reading this has nothing left to resolve.
+    assert "GIT_LABS_KEY" in labs["verify"]["shell"]["command"]
+    assert "{NAME}" not in json.dumps(labs["verify"])
+    assert "$GIT_LABS_HOST" in labs["content"]
+    assert "{NAME}" not in labs["content"]
+    assert "GIT_BITBUCKET_KEY" in other["verify"]["shell"]["command"]
+
+    # And the key itself never comes back out.
+    assert (
+        "key-for-labs"
+        not in client.get(
+            f"/api/v1/connectors/{labs['connector_id']}", headers=headers
+        ).text
+    )
+
+    # A name that would make no usable variable name is refused rather than silently
+    # mangled. The connector-name pattern catches this one first, which is why the slug
+    # guard behind it is defence in depth rather than the only thing standing there.
+    refused = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "git-ssh",
+            "name": "___",
+            "values": {"GIT_{NAME}_HOST": "h.example.com", "GIT_{NAME}_KEY": "k"},
+        },
+    )
+    assert refused.status_code in (400, 422)
+
+    # Punctuation in a name still yields a clean variable name.
+    dotted = add("ci.internal", "ci.example.com", "22")
+    assert "GIT_CI_INTERNAL_HOST" in dotted["normal_values"]

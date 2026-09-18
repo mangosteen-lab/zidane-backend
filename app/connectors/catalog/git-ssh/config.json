@@ -1,0 +1,68 @@
+{
+  "template": "git-ssh",
+  "version": "2026.09",
+  "title": "Git over SSH",
+  "description": "Clone, fetch and push to one git host with a deploy or account key \u2014 for repositories no token-based connector reaches. Name it after the host, since you can add one of these per host.",
+  "category": "Development",
+  "recommended": false,
+  "inputs": [
+    {
+      "key": "GIT_{NAME}_HOST",
+      "label": "Host",
+      "required": true,
+      "example": "git.example.com",
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$",
+      "help": "The hostname only \u2014 no scheme, no port, no path. The port goes in its own field below."
+    },
+    {
+      "key": "GIT_{NAME}_PORT",
+      "label": "SSH port",
+      "required": false,
+      "default": "22",
+      "example": "22222",
+      "pattern": "^[0-9]{1,5}$",
+      "help": "Leave at 22 unless the host listens elsewhere. Set here rather than in the URL, so both git@host: and ssh://\u2026:port/ forms work."
+    },
+    {
+      "key": "GIT_{NAME}_USER",
+      "label": "SSH user",
+      "required": false,
+      "default": "git",
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "help": "Almost always `git`. Gerrit and some self-hosted setups use a per-person account instead."
+    },
+    {
+      "key": "GIT_{NAME}_KEY",
+      "label": "Private key",
+      "secret": true,
+      "required": true,
+      "help": "The whole OpenSSH private key, BEGIN and END lines included. Prefer a deploy key scoped to the repositories this agent needs, read-only unless it must push \u2014 an account key carries everything you can reach. It must have no passphrase: nothing can type one."
+    },
+    {
+      "key": "GIT_{NAME}_KNOWN_HOSTS",
+      "label": "Host public key",
+      "required": false,
+      "example": "git.example.com ssh-ed25519 AAAAC3Nz\u2026",
+      "help": "Optional but worth setting: one line from the host's known_hosts, or `ssh-keyscan -p PORT HOST`. With it the host is verified on every connection; without it the first connection is trusted blind."
+    }
+  ],
+  "verify": {
+    "shell": {
+      "command": "k=\"$TMPDIR/key\"; kh=\"$TMPDIR/known_hosts\"; : > \"$kh\"\nprintf '%s\\n' \"${GIT_{NAME}_KEY}\" > \"$k\"; chmod 600 \"$k\"\n[ -n \"${GIT_{NAME}_KNOWN_HOSTS:-}\" ] && printf '%s\\n' \"$GIT_{NAME}_KNOWN_HOSTS\" > \"$kh\"\nstrict=accept-new; [ -s \"$kh\" ] && strict=yes\nout=$(ssh -i \"$k\" -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$kh\" -o StrictHostKeyChecking=\"$strict\" -o ConnectTimeout=10 -p \"${GIT_{NAME}_PORT:-22}\" -T \"${GIT_{NAME}_USER:-git}@${GIT_{NAME}_HOST}\" 2>&1) || true\ncase \"$out\" in\n  *\"Permission denied\"*|*\"Authentication failed\"*|*\"Too many authentication\"*)\n    echo \"the host did not accept this key: $out\" >&2; exit 1;;\n  *\"Host key verification failed\"*|*\"REMOTE HOST IDENTIFICATION HAS CHANGED\"*)\n    echo \"the host key does not match what is pinned: $out\" >&2; exit 1;;\n  *\"Could not resolve\"*|*\"Connection refused\"*|*\"Connection timed out\"*|*\"No route to host\"*)\n    echo \"could not reach the host: $out\" >&2; exit 1;;\nesac\necho \"${out:-the host accepted this key}\"",
+      "timeout_seconds": 30
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Set it if this key is rotated on a schedule, or if the host expires deploy keys."
+  },
+  "requires": {
+    "commands": [
+      "ssh",
+      "git"
+    ]
+  }
+}

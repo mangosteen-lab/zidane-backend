@@ -4156,6 +4156,37 @@ async def get_connector_template(template: str, _: Principal = Depends(principal
     return {**catalog_payload(found), "content": found["content"]}
 
 
+NAME_TOKEN = "{NAME}"
+
+
+def template_slug(name: str) -> str:
+    """The connector's name, as a fragment of an environment-variable name."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").upper()
+
+
+def substitute_name(value: Any, slug: str) -> Any:
+    """Replace `{NAME}` throughout a template, so it can be added more than once.
+
+    One value name has exactly one owner, which is what stops two connectors quietly
+    fighting over `process.env`. That rule is right, and it would otherwise mean a
+    template could only ever be used once: a second `git-ssh` would declare the same
+    `GIT_SSH_KEY` and be refused.
+
+    So a template may put `{NAME}` in its value names, its health check, and its
+    instructions, and adding it substitutes the connector's own name — `labs` gives
+    `GIT_LABS_HOST`, `bitbucket` gives `GIT_BITBUCKET_HOST`. The SKILL.md is substituted
+    too, so what the agent reads names the variables it actually has rather than a
+    placeholder it has to resolve. It is a copy, so this costs nothing afterwards.
+    """
+    if isinstance(value, str):
+        return value.replace(NAME_TOKEN, slug)
+    if isinstance(value, list):
+        return [substitute_name(item, slug) for item in value]
+    if isinstance(value, dict):
+        return {key: substitute_name(item, slug) for key, item in value.items()}
+    return value
+
+
 def connector_payload(
     row: dict[str, Any], *, include_content: bool = False
 ) -> dict[str, Any]:
@@ -4278,11 +4309,21 @@ async def create_connector_from_template(
     await validate_account_scope(body, p.user_id)
     name = body.name or body.template
     await unique_account_name("connectors", name, p.user_id, "connector", "connector")
+    slug = template_slug(name)
     normal: dict[str, str] = {}
     secrets: dict[str, str | None] = {}
     for declared in template.get("inputs", []):
-        key = str(declared.get("key", ""))
-        supplied = body.values.get(key, "").strip()
+        # Read by the template's own key, because that is what the form sent; store by
+        # the substituted one, which is what the agent will actually look up.
+        declared_key = str(declared.get("key", ""))
+        key = substitute_name(declared_key, slug)
+        if not SAFE_ENV_KEY.fullmatch(key):
+            fail(
+                400,
+                "connector.invalid_value",
+                f"{name} does not make a usable variable name ({key})",
+            )
+        supplied = body.values.get(declared_key, "").strip()
         if not supplied:
             supplied = str(declared.get("default", ""))
         if not supplied and declared.get("required"):
@@ -4311,13 +4352,13 @@ async def create_connector_from_template(
         "user_id": p.user_id,
         "name": name,
         "content": skill_repository.with_skill_identity(
-            template["content"], connector_id
+            substitute_name(template["content"], slug), connector_id
         ),
         "title": template.get("title") or name,
         "description": template.get("description", ""),
         "normal_values": normal,
         "secret_values": encrypted_values(secrets, None),
-        "verify": template.get("verify"),
+        "verify": substitute_name(template.get("verify"), slug),
         "expires": expires or None,
         # Provenance for a nudge, never for an update.
         "source": {
