@@ -3,6 +3,8 @@
   "version": "2026.09",
   "title": "Jira",
   "description": "Search, read, comment on, create and transition Jira issues.",
+  "category": "Project Management",
+  "recommended": true,
   "inputs": [
     {
       "key": "JIRA_SITE",
@@ -10,7 +12,7 @@
       "required": true,
       "example": "https://acme.atlassian.net",
       "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
-      "help": "The base URL only — no trailing slash, and no /jira or /browse suffix. The connector adds the API path itself."
+      "help": "The base URL only \u2014 no trailing slash, and no /jira or /browse suffix. The connector adds the API path itself."
     },
     {
       "key": "JIRA_EMAIL",
@@ -25,7 +27,7 @@
       "label": "API token",
       "secret": true,
       "required": true,
-      "help": "Atlassian → Account settings → Security → Create and manage API tokens → Create API token. Copy it immediately; it is shown once. If you also add the Confluence connector, the same token works there and is entered separately."
+      "help": "Atlassian \u2192 Account settings \u2192 Security \u2192 Create and manage API tokens \u2192 Create API token. Copy it immediately; it is shown once. If you also add the Confluence connector, the same token works there and is entered separately."
     }
   ],
   "verify": {
@@ -37,7 +39,9 @@
         "username": "${JIRA_EMAIL}",
         "password": "${JIRA_TOKEN}"
       },
-      "headers": { "Accept": "application/json" },
+      "headers": {
+        "Accept": "application/json"
+      },
       "expect_status": 200,
       "timeout_seconds": 20
     },
@@ -50,6 +54,9 @@
     "help": "Atlassian API tokens carry an expiry date chosen when the token is created. Copy it here so the agent can warn before it lapses."
   },
   "requires": {
-    "commands": ["curl", "jq"]
+    "commands": [
+      "curl",
+      "jq"
+    ]
   }
 }

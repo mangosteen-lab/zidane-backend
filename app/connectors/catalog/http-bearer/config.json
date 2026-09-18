@@ -3,6 +3,8 @@
   "version": "2026.09",
   "title": "HTTP API (bearer token)",
   "description": "A generic starting point for any internal or third-party API that authenticates with a bearer token. Rename it after the service and fill in its real endpoints.",
+  "category": "Generic / API",
+  "recommended": false,
   "inputs": [
     {
       "key": "API_BASE_URL",
@@ -26,15 +28,20 @@
       "default": "/",
       "example": "/v1/me",
       "pattern": "^/",
-      "help": "A read-only endpoint that returns 200 when the token is valid — often /me, /user, /v1/ping or /healthz. The agent calls this on a timer to notice a revoked or expired token before somebody depends on it."
+      "help": "A read-only endpoint that returns 200 when the token is valid \u2014 often /me, /user, /v1/ping or /healthz. The agent calls this on a timer to notice a revoked or expired token before somebody depends on it."
     }
   ],
   "verify": {
     "http": {
       "method": "GET",
       "url": "${API_BASE_URL}${API_VERIFY_PATH}",
-      "auth": { "type": "bearer", "token": "${API_TOKEN}" },
-      "headers": { "Accept": "application/json" },
+      "auth": {
+        "type": "bearer",
+        "token": "${API_TOKEN}"
+      },
+      "headers": {
+        "Accept": "application/json"
+      },
       "expect_status": 200,
       "timeout_seconds": 20
     },
@@ -47,6 +54,9 @@
     "help": "Optional. Set it if this service issues tokens with a known expiry."
   },
   "requires": {
-    "commands": ["curl", "jq"]
+    "commands": [
+      "curl",
+      "jq"
+    ]
   }
 }

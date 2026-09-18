@@ -4125,6 +4125,10 @@ def catalog_payload(template: dict[str, Any]) -> dict[str, Any]:
         "version": template.get("version", ""),
         "title": template.get("title") or template["template"],
         "description": template.get("description", ""),
+        # Where the picker files it, and whether it leads. Declared by the template so a
+        # new one lands in the right place without the console being taught about it.
+        "category": template.get("category", ""),
+        "recommended": bool(template.get("recommended")),
         "inputs": template.get("inputs", []),
         "verify_kind": "http"
         if (template.get("verify") or {}).get("http")
