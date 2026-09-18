@@ -2986,3 +2986,222 @@ def test_a_lapsed_connector_becomes_an_event_on_the_agents_stream(client) -> Non
         assert len(stream) == 2
         assert stream[1]["outcome"] == "success"
         assert "working again" in stream[1]["text"]
+
+
+def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> None:
+    """Adding a shipped connector fills it in and hands the account an ordinary row."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "catalog@example.test", "password": "catalog-pass-1"},
+        ).json()["access_token"]
+    }
+
+    catalog = client.get("/api/v1/connector-catalog", headers=headers).json()["items"]
+    names = {item["template"] for item in catalog}
+    assert {"github", "jira", "confluence", "http-bearer"} <= names
+    jira = next(item for item in catalog if item["template"] == "jira")
+    assert jira["verify_kind"] == "http"
+    # The form is drawn from the template's declared inputs.
+    assert {declared["key"] for declared in jira["inputs"]} == {
+        "JIRA_SITE",
+        "JIRA_EMAIL",
+        "JIRA_TOKEN",
+    }
+
+    # A value that does not match the template's pattern is refused with the label the
+    # person actually saw, not the variable name.
+    bad = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jira",
+            "values": {
+                "JIRA_SITE": "https://acme.atlassian.net/jira",
+                "JIRA_EMAIL": "you@acme.com",
+                "JIRA_TOKEN": "atl-secret-value",
+            },
+        },
+    )
+    assert bad.status_code == 400
+    assert bad.json()["detail"]["error"]["code"] == "connector.invalid_value"
+
+    # A required value nobody supplied is named.
+    missing = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jira",
+            "values": {"JIRA_SITE": "https://acme.atlassian.net"},
+        },
+    )
+    assert missing.status_code == 400
+    assert missing.json()["detail"]["error"]["code"] == "connector.missing_value"
+
+    created = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jira",
+            "values": {
+                "JIRA_SITE": "https://acme.atlassian.net",
+                "JIRA_EMAIL": "you@acme.com",
+                "JIRA_TOKEN": "atl-secret-value",
+            },
+            "expires_at": "2027-01-01T00:00:00Z",
+        },
+    )
+    assert created.status_code == 201
+    row = created.json()
+    # Ordinary values inline, the secret by name only — never back to the browser.
+    assert row["normal_values"]["JIRA_SITE"] == "https://acme.atlassian.net"
+    assert row["secret_values"] == [{"key": "JIRA_TOKEN", "configured": True}]
+    assert "atl-secret-value" not in created.text
+    # The verify probe comes from the template, and the expiry from the person.
+    assert row["verify"]["http"]["url"] == "${JIRA_SITE}/rest/api/3/myself"
+    assert row["expires"]["at"] == "2027-01-01T00:00:00Z"
+    # Provenance for a nudge — it is a copy, not a link.
+    assert row["source"] == {
+        "scope": "catalog",
+        "template": "jira",
+        "version": "2026.09",
+    }
+    # And the row's own id travels in the file, as a skill's does.
+    assert f"id: {row['connector_id']}" in row["content"]
+
+    listed = client.get("/api/v1/connectors", headers=headers).json()["items"]
+    assert [item["name"] for item in listed] == ["jira"]
+    # Adding the same template twice needs a name of its own.
+    again = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jira",
+            "values": {
+                "JIRA_SITE": "https://other.atlassian.net",
+                "JIRA_EMAIL": "you@acme.com",
+                "JIRA_TOKEN": "second-value",
+            },
+        },
+    )
+    assert again.status_code == 409
+    assert (
+        client.delete(
+            f"/api/v1/connectors/{row['connector_id']}", headers=headers
+        ).status_code
+        == 200
+    )
+
+
+def test_account_connectors_sync_to_the_agents_that_may_see_them(client) -> None:
+    """Visibility decides what reaches an agent, and revoking it takes the copy back."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "connsync@example.test", "password": "conn-sync-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "sync"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-conn-sync",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {"agent_storage": {"version": 7, "resources": []}},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+
+        made = client.post(
+            "/api/v1/connectors",
+            headers=headers,
+            json={
+                "name": "wiki",
+                "content": "---\nname: wiki\ndescription: The wiki.\n---\n# Wiki\n",
+                "title": "Wiki",
+                "normal_values": {"WIKI_SITE": "https://wiki.example"},
+                "secret_values": {"WIKI_TOKEN": "wiki-secret-value"},
+                "verify": {"http": {"url": "${WIKI_SITE}/me"}, "interval_minutes": 360},
+                "visibility": "none",
+            },
+        ).json()
+
+        # Visible to nobody: the sync carries nothing.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            asked = agent_receive_type(ws, "AGENT_DATA")
+            assert asked["operation"] == "account.refresh"
+            assert asked["connectors"] == []
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": asked["request_id"],
+                    "ok": True,
+                    "result": {
+                        "connectors": {"created": 0, "updated": 0, "removed": 1}
+                    },
+                }
+            )
+            pending.result(timeout=5)
+
+        # Shared with everything: the value is decrypted for the agent channel alone.
+        client.put(
+            f"/api/v1/connectors/{made['connector_id']}",
+            headers=headers,
+            json={
+                "name": "wiki",
+                "content": "---\nname: wiki\ndescription: The wiki.\n---\n# Wiki\n",
+                "title": "Wiki",
+                "normal_values": {"WIKI_SITE": "https://wiki.example"},
+                # A null keeps the stored value rather than re-entering it.
+                "secret_values": {"WIKI_TOKEN": None},
+                "verify": {"http": {"url": "${WIKI_SITE}/me"}, "interval_minutes": 360},
+                "visibility": "all",
+            },
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            asked = agent_receive_type(ws, "AGENT_DATA")
+            sent = asked["connectors"]
+            assert len(sent) == 1
+            assert sent[0]["source_id"] == made["connector_id"]
+            assert sent[0]["secret_values"] == ["WIKI_TOKEN"]
+            assert sent[0]["secret_entries"] == {"WIKI_TOKEN": "wiki-secret-value"}
+            # The account's row id is stamped into the file it sends.
+            assert f"id: {made['connector_id']}" in sent[0]["content"]
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": asked["request_id"],
+                    "ok": True,
+                    "result": {
+                        "connectors": {"created": 1, "updated": 0, "removed": 0}
+                    },
+                }
+            )
+            synced = pending.result(timeout=5)
+        assert synced.status_code == 200
+        # The browser never sees the value on the way back out.
+        readback = client.get(
+            f"/api/v1/connectors/{made['connector_id']}", headers=headers
+        )
+        assert "wiki-secret-value" not in readback.text
+        assert readback.json()["secret_values"] == [
+            {"key": "WIKI_TOKEN", "configured": True}
+        ]

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -527,6 +528,41 @@ class Mapping(AccountScope):
     # Name -> value. A null keeps whatever is already stored for that name, so the
     # browser can edit a map without re-entering credentials it never receives back.
     secret_values: dict[str, str | None] = Field(default_factory=dict, max_length=500)
+
+
+class ConnectorWrite(AccountScope):
+    """An account connector: a SKILL.md, its values, a health check, and an expiry.
+
+    The same shape the agent stores, because that is the point of a connector — the
+    account row and the folder on the agent are the same two files. Secret values are
+    encrypted here per key and cross only the authenticated agent channel, exactly as a
+    config map's do; the browser never reads one back.
+    """
+
+    name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+    content: str = Field(min_length=1, max_length=1_000_000)
+    title: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2_000)
+    normal_values: dict[str, str] = Field(default_factory=dict, max_length=100)
+    # Name -> value. A null keeps whatever is stored, so the browser can edit a
+    # connector without re-entering a credential it never receives back.
+    secret_values: dict[str, str | None] = Field(default_factory=dict, max_length=100)
+    verify: dict[str, Any] | None = None
+    expires: dict[str, Any] | None = None
+
+
+class ConnectorFromTemplate(AccountScope):
+    """Add a catalog template to the account, filling in what only the person knows.
+
+    The template is copied, never linked: what comes out is an ordinary connector row
+    the account owns outright. `values` answers the template's declared inputs — the
+    secret ones are encrypted on the way in and the rest are stored inline.
+    """
+
+    template: str = Field(pattern=r"^[a-z][a-z0-9-]{0,63}$")
+    name: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9._-]{0,63}$")
+    values: dict[str, str] = Field(default_factory=dict, max_length=100)
+    expires_at: str | None = Field(default=None, max_length=64)
 
 
 class KnowledgeWrite(AccountScope):
@@ -2588,6 +2624,44 @@ async def sweep_threads(agent: dict[str, Any]) -> None:
 
 
 # A scheduled run's report: the message announcing it, and the two turns the session had.
+log = logging.getLogger("zidane.agent_socket")
+
+# Every frame the `/ws/agent` handler acts on. A frame that reaches the server and
+# matches nothing is dropped in silence — the agent's send succeeds, nothing is stored,
+# and there is no error anywhere to find. That has cost an afternoon at least once, so
+# an unrecognised type says so rather than vanishing. Adding a frame means adding it
+# here, to the handler, and to `docs/agent-protocol.md`.
+KNOWN_AGENT_FRAMES = frozenset(
+    {
+        "REGISTER",
+        "PONG",
+        "LOG",
+        "MEMORY_RESULT",
+        "AGENT_DATA_RESULT",
+        "LLM_AUTH_EVENT",
+        "LLM_AUTH_PROMPT",
+        "LLM_AUTH_DONE",
+        "PROMPT_EVENT",
+        "PROMPT_DONE",
+        "BUSY",
+        "REACT",
+        "EXPORT_READY",
+        "IMPORT_DONE",
+        "STATE_APPLIED",
+        "STATE_REJECTED",
+        "RESOURCE_APPLIED",
+        "RESOURCE_REJECTED",
+        "THREAD_COMPACTED",
+        "THREAD_COMPACT_FAILED",
+        "THREAD_DELETED",
+        "THREAD_DELETE_FAILED",
+        "TASK_REPORT",
+        "CONNECTOR_STATUS",
+        "AGENT_INFO_APPLIED",
+        "AGENT_INFO_REJECTED",
+    }
+)
+
 TASK_REPORT_LIMIT = 20_000
 TASK_HEADLINE_LIMIT = 2_000
 
@@ -4016,6 +4090,284 @@ def config_map_payload(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+CATALOG_DIRECTORY = Path(__file__).resolve().parent / "connectors" / "catalog"
+CATALOG_SAFE_SLUG = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+
+
+def read_catalog() -> dict[str, dict[str, Any]]:
+    """The connector templates that ship with this release.
+
+    Content, not code: two files per template, authored in the repository and reviewed
+    like anything else. They are read from disk rather than fetched, so the catalog's
+    version is this build's version and a template can never arrive from somewhere
+    nobody reviewed.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    if not CATALOG_DIRECTORY.is_dir():
+        return found
+    for entry in sorted(CATALOG_DIRECTORY.iterdir()):
+        if not entry.is_dir() or not CATALOG_SAFE_SLUG.fullmatch(entry.name):
+            continue
+        try:
+            config = json.loads((entry / "config.json").read_text())
+            content = (entry / "SKILL.md").read_text()
+        except (OSError, ValueError):
+            log.warning("unreadable connector template %r", entry.name)
+            continue
+        found[entry.name] = {**config, "template": entry.name, "content": content}
+    return found
+
+
+def catalog_payload(template: dict[str, Any]) -> dict[str, Any]:
+    """What the console needs to draw a setup form, and nothing it should not show."""
+    return {
+        "template": template["template"],
+        "version": template.get("version", ""),
+        "title": template.get("title") or template["template"],
+        "description": template.get("description", ""),
+        "inputs": template.get("inputs", []),
+        "verify_kind": "http"
+        if (template.get("verify") or {}).get("http")
+        else "shell"
+        if (template.get("verify") or {}).get("shell")
+        else None,
+        "asks_expiry": bool((template.get("expires") or {}).get("ask")),
+        "requires": template.get("requires", {}),
+    }
+
+
+@app.get("/api/v1/connector-catalog")
+async def list_connector_catalog(_: Principal = Depends(principal)):
+    """The templates available to start a connector from."""
+    return {"items": [catalog_payload(t) for t in read_catalog().values()]}
+
+
+@app.get("/api/v1/connector-catalog/{template}")
+async def get_connector_template(template: str, _: Principal = Depends(principal)):
+    found = read_catalog().get(template)
+    if not found:
+        fail(404, "connector_template.not_found", "connector template not found")
+    # The SKILL.md is shown so somebody can read what they are about to trust.
+    return {**catalog_payload(found), "content": found["content"]}
+
+
+def connector_payload(
+    row: dict[str, Any], *, include_content: bool = False
+) -> dict[str, Any]:
+    """Secret values by name only — a value is never returned to the browser."""
+    payload = {
+        "connector_id": row["id"],
+        "name": row["name"],
+        "title": row.get("title") or row["name"],
+        "description": row.get("description", ""),
+        "normal_values": row.get("normal_values") or {},
+        "secret_values": [
+            {"key": key, "configured": bool(ciphertext)}
+            for key, ciphertext in sorted(stored_secret_values(row).items())
+        ],
+        "verify": row.get("verify"),
+        "expires": row.get("expires"),
+        "source": row.get("source"),
+        "visibility": row.get("visibility", "all"),
+        "agent_ids": row.get("agent_ids", []),
+        "created_at": row["created"],
+        "updated_at": row["updated"],
+    }
+    if include_content:
+        payload["content"] = row["content"]
+    return payload
+
+
+def encrypted_values(
+    supplied: dict[str, str | None], existing: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Encrypt each supplied secret value; a null carries the stored one forward."""
+    stored = stored_secret_values(existing)
+    encrypted: dict[str, Any] = {}
+    for key, value in supplied.items():
+        if not SAFE_ENV_KEY.fullmatch(key):
+            fail(400, "connector.invalid_secret_value", f"unsafe value name: {key}")
+        if key.startswith(("ZIDANE_", "AI_AGENT_")):
+            fail(400, "connector.reserved_secret_value", f"reserved value name: {key}")
+        if value is None:
+            encrypted[key] = stored.get(key)
+            continue
+        if not value or len(value.encode()) > 1_000_000:
+            fail(
+                400,
+                "connector.invalid_secret_value",
+                f"the value for {key} must contain 1 to 1000000 bytes",
+            )
+        encrypted[key] = store.crypto.encrypt(value.encode()).decode()
+    return encrypted
+
+
+@app.get("/api/v1/connectors")
+async def list_account_connectors(p: Principal = Depends(principal)):
+    return {
+        "items": [
+            connector_payload(row)
+            for row in await store.find_many(
+                "connectors", {"user_id": p.user_id}, sort=[("name", 1)]
+            )
+        ]
+    }
+
+
+@app.get("/api/v1/connectors/{connector_id}")
+async def get_account_connector(connector_id: str, p: Principal = Depends(principal)):
+    row = await store.find_one("connectors", {"id": connector_id})
+    if not row:
+        fail(404, "connector.not_found", "connector not found")
+    owner(row["user_id"], p)
+    return connector_payload(row, include_content=True)
+
+
+@app.post("/api/v1/connectors", status_code=201)
+async def create_account_connector(
+    body: ConnectorWrite, p: Principal = Depends(principal)
+):
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name(
+        "connectors", body.name, p.user_id, "connector", "connector"
+    )
+    connector_id = ident()
+    timestamp = now()
+    row = {
+        "id": connector_id,
+        "user_id": p.user_id,
+        "name": body.name,
+        # The row's own id travels in the file, as a skill's does, so an agent's copy
+        # re-links to this row rather than appearing twice.
+        "content": skill_repository.with_skill_identity(body.content, connector_id),
+        "title": (body.title or body.name).strip(),
+        "description": (body.description or "").strip(),
+        "normal_values": body.normal_values,
+        "secret_values": encrypted_values(body.secret_values, None),
+        "verify": body.verify,
+        "expires": body.expires,
+        "source": {"scope": "account"},
+        **account_scope_fields(body),
+        "created": timestamp,
+        "updated": timestamp,
+    }
+    await store.insert("connectors", row)
+    return connector_payload(row, include_content=True)
+
+
+@app.post("/api/v1/connectors/from-template", status_code=201)
+async def create_connector_from_template(
+    body: ConnectorFromTemplate, p: Principal = Depends(principal)
+):
+    """Copy a catalog template into the account, filled in.
+
+    A copy, never a link. What comes out is an ordinary connector row the account owns
+    outright — editable, publishable, deletable, and indistinguishable afterwards from
+    one written by hand. The template it came from is recorded so a console can offer a
+    diff when a newer one ships; it never applies on its own, because an upstream edit
+    must not be able to break a working integration from outside the account.
+    """
+    template = read_catalog().get(body.template)
+    if not template:
+        fail(404, "connector_template.not_found", "connector template not found")
+    await validate_account_scope(body, p.user_id)
+    name = body.name or body.template
+    await unique_account_name("connectors", name, p.user_id, "connector", "connector")
+    normal: dict[str, str] = {}
+    secrets: dict[str, str | None] = {}
+    for declared in template.get("inputs", []):
+        key = str(declared.get("key", ""))
+        supplied = body.values.get(key, "").strip()
+        if not supplied:
+            supplied = str(declared.get("default", ""))
+        if not supplied and declared.get("required"):
+            fail(400, "connector.missing_value", f"{key} is required")
+        pattern = declared.get("pattern")
+        if supplied and pattern and not re.fullmatch(str(pattern), supplied):
+            fail(
+                400,
+                "connector.invalid_value",
+                f"{declared.get('label') or key} is not in the expected form",
+            )
+        if declared.get("secret"):
+            if supplied:
+                secrets[key] = supplied
+        elif supplied:
+            normal[key] = supplied
+    expires = dict(template.get("expires") or {})
+    expires.pop("ask", None)
+    expires.pop("help", None)
+    if body.expires_at:
+        expires["at"] = body.expires_at
+    connector_id = ident()
+    timestamp = now()
+    row = {
+        "id": connector_id,
+        "user_id": p.user_id,
+        "name": name,
+        "content": skill_repository.with_skill_identity(
+            template["content"], connector_id
+        ),
+        "title": template.get("title") or name,
+        "description": template.get("description", ""),
+        "normal_values": normal,
+        "secret_values": encrypted_values(secrets, None),
+        "verify": template.get("verify"),
+        "expires": expires or None,
+        # Provenance for a nudge, never for an update.
+        "source": {
+            "scope": "catalog",
+            "template": body.template,
+            "version": str(template.get("version", "")),
+        },
+        **account_scope_fields(body),
+        "created": timestamp,
+        "updated": timestamp,
+    }
+    await store.insert("connectors", row)
+    return connector_payload(row, include_content=True)
+
+
+@app.put("/api/v1/connectors/{connector_id}")
+async def update_account_connector(
+    connector_id: str, body: ConnectorWrite, p: Principal = Depends(principal)
+):
+    row = await store.find_one("connectors", {"id": connector_id})
+    if not row:
+        fail(404, "connector.not_found", "connector not found")
+    owner(row["user_id"], p)
+    await validate_account_scope(body, p.user_id)
+    await unique_account_name(
+        "connectors", body.name, p.user_id, "connector", "connector", connector_id
+    )
+    fields = {
+        "name": body.name,
+        "content": skill_repository.with_skill_identity(body.content, connector_id),
+        "title": (body.title or body.name).strip(),
+        "description": (body.description or "").strip(),
+        "normal_values": body.normal_values,
+        "secret_values": encrypted_values(body.secret_values, row),
+        "verify": body.verify,
+        "expires": body.expires,
+        **account_scope_fields(body),
+        "updated": now(),
+    }
+    await store.update("connectors", connector_id, fields)
+    return connector_payload({**row, **fields}, include_content=True)
+
+
+@app.delete("/api/v1/connectors/{connector_id}")
+async def delete_account_connector(
+    connector_id: str, p: Principal = Depends(principal)
+):
+    row = await store.find_one("connectors", {"id": connector_id})
+    if not row:
+        fail(404, "connector.not_found", "connector not found")
+    owner(row["user_id"], p)
+    await store.delete("connectors", connector_id)
+    return {"deleted": True}
+
+
 @app.put("/api/v1/config-maps/{map_id}")
 async def put_map(map_id: str, body: Mapping, p: Principal = Depends(principal)):
     await validate_account_scope(body, p.user_id)
@@ -4138,7 +4490,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
     agent has never imported are left alone; importing stays an explicit choice.
     """
     await owned_agent(agent_id, p)
-    skills, configs, knowledge = [], [], []
+    skills, configs, knowledge, connectors = [], [], [], []
     for row in await store.find_many("skills", {"user_id": p.user_id}):
         if visible_to_agent(row, agent_id):
             skills.append(
@@ -4163,6 +4515,24 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     "secret_entries": decrypt_secret_values(row),
                 }
             )
+    for row in await store.find_many("connectors", {"user_id": p.user_id}):
+        if visible_to_agent(row, agent_id):
+            connectors.append(
+                {
+                    "source_id": row["id"],
+                    "name": row["name"],
+                    "content": skill_repository.with_skill_identity(
+                        row["content"], row["id"]
+                    ),
+                    "title": row.get("title") or row["name"],
+                    "description": row.get("description", ""),
+                    "normal_values": row.get("normal_values") or {},
+                    "secret_values": sorted(stored_secret_values(row)),
+                    "secret_entries": decrypt_secret_values(row),
+                    "verify": row.get("verify"),
+                    "expires": row.get("expires"),
+                }
+            )
     assets: dict[str, list[dict[str, str]]] = {}
     for row in await store.find_many("knowledge_assets", {"user_id": p.user_id}):
         assets.setdefault(row["knowledge_id"], []).append(
@@ -4181,7 +4551,7 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
                     "assets": assets.get(row["id"], []),
                 }
             )
-    payload = {"k": skills, "c": configs, "n": knowledge}
+    payload = {"k": skills, "c": configs, "n": knowledge, "x": connectors}
     if len(json.dumps(payload).encode()) > 1_500_000:
         fail(
             413,
@@ -4196,9 +4566,11 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
             skills=skills,
             configs=configs,
             knowledge=knowledge,
+            connectors=connectors,
         )
     finally:
-        for item in configs:
+        # The plaintext existed only to cross the agent channel; drop it either way.
+        for item in (*configs, *connectors):
             item["secret_entries"] = {}
 
 
@@ -5363,6 +5735,13 @@ async def agent_socket(ws: WebSocket):
                 await ws.close(code=1002)
                 return
             kind = message.get("type")
+            if kind not in KNOWN_AGENT_FRAMES:
+                # Not fatal — an agent newer than this server may send something it does
+                # not know yet — but never silent: this is where a frame added on one
+                # side and not the other goes to be lost.
+                log.warning(
+                    "unhandled agent frame %r from agent %s", kind, agent_id or "?"
+                )
             if kind == "REGISTER":
                 session_value = message.get("session_token", "")
                 auth = None
