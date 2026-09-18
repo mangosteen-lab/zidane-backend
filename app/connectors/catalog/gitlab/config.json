@@ -1,0 +1,49 @@
+{
+  "template": "gitlab",
+  "version": "2026.09",
+  "title": "GitLab",
+  "description": "Merge requests, issues, pipelines and repositories through the glab CLI, on gitlab.com or your own instance.",
+  "category": "Development",
+  "recommended": false,
+  "inputs": [
+    {
+      "key": "GITLAB_URL",
+      "label": "Instance URL",
+      "required": true,
+      "default": "https://gitlab.com",
+      "example": "https://gitlab.example.com",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
+      "help": "The base URL only — no trailing slash and no /api suffix. Leave it as gitlab.com unless this is a self-hosted instance."
+    },
+    {
+      "key": "GITLAB_TOKEN",
+      "label": "Personal access token",
+      "secret": true,
+      "required": true,
+      "help": "GitLab → your avatar → Edit profile → Access tokens → Add new token. Grant the `api` scope to read and comment, and `write_repository` as well if agents should push. A project or group access token works too, and is narrower.",
+      "pattern": "^[A-Za-z0-9_-]{20,}$"
+    }
+  ],
+  "verify": {
+    "http": {
+      "method": "GET",
+      "url": "${GITLAB_URL}/api/v4/user",
+      "headers": {
+        "PRIVATE-TOKEN": "${GITLAB_TOKEN}",
+        "Accept": "application/json"
+      },
+      "expect_status": 200,
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "GitLab personal access tokens carry an expiry date, and an instance may cap how far ahead it can be. Copy the date shown when the token was created."
+  },
+  "requires": {
+    "commands": ["glab", "git", "jq"]
+  }
+}

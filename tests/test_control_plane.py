@@ -3000,7 +3000,23 @@ def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> N
 
     catalog = client.get("/api/v1/connector-catalog", headers=headers).json()["items"]
     names = {item["template"] for item in catalog}
-    assert {"github", "jira", "confluence", "http-bearer"} <= names
+    assert {"github", "gitlab", "jira", "confluence", "http-bearer"} <= names
+    # Every shipped template declares where the picker files it, so a new one needs no
+    # console change to land in the right section.
+    for item in catalog:
+        assert item["category"], f"{item['template']} declares no category"
+    gitlab = next(item for item in catalog if item["template"] == "gitlab")
+    assert gitlab["category"] == "Development"
+    assert {declared["key"] for declared in gitlab["inputs"]} == {
+        "GITLAB_URL",
+        "GITLAB_TOKEN",
+    }
+    # Namespaced away from GitHub's, so an account can hold both. One value name has one
+    # owner, and two forge connectors sharing GH_TOKEN would refuse to coexist.
+    github = next(item for item in catalog if item["template"] == "github")
+    assert not {declared["key"] for declared in github["inputs"]} & {
+        declared["key"] for declared in gitlab["inputs"]
+    }
     jira = next(item for item in catalog if item["template"] == "jira")
     assert jira["verify_kind"] == "http"
     # The form is drawn from the template's declared inputs.
