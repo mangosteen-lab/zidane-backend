@@ -1,6 +1,6 @@
 {
   "template": "github",
-  "version": "2026.09",
+  "version": "2026.09.1",
   "title": "GitHub",
   "description": "Issues, pull requests, reviews, releases and Actions runs through the gh CLI.",
   "category": "Development",
@@ -20,7 +20,7 @@
       "required": false,
       "default": "github.com",
       "example": "github.example.com",
-      "help": "Leave as github.com unless this is GitHub Enterprise Server."
+      "help": "Leave as github.com unless this is GitHub Enterprise Server. The connector also uses it to rewrite git@<host>: URLs to https, so an SSH-style clone works with the token."
     }
   ],
   "verify": {

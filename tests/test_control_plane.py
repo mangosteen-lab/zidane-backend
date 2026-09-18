@@ -3241,7 +3241,7 @@ def test_an_agent_asks_for_its_account_resources_and_the_server_answers(client) 
                 "capabilities": {"agent_storage": {"version": 7, "resources": []}},
             }
         )
-        agent_id = agent_receive(ws)["agent_id"]
+        agent_receive(ws)  # registered; this agent is identified by its socket
 
         # The agent asks. Nothing on the server was waiting for a clock.
         ws.send_json({"type": "ACCOUNT_SYNC_REQUEST", "reason": "timer"})
