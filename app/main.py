@@ -1023,6 +1023,7 @@ async def create_org(body: OrgCreate, p: Principal = Depends(principal)):
         "orgs",
         {"id": org_id, "name": name, "created_by": p.user_id, "created": timestamp},
     )
+    await join_org_room(org_id, p.user_id)
     return org_payload(org)
 
 
@@ -1156,6 +1157,54 @@ async def accept_invite(code: str, p: Principal = Depends(principal)):
     return await my_org(p)
 
 
+async def org_room(org_id: str, owner_id: str) -> dict[str, Any]:
+    """The room every member of an organization is in, made if it is not there yet.
+
+    An organization has one from the moment it is founded, the way an account has its own
+    default room: somewhere to talk before anybody has thought about rooms. It cannot be
+    deleted or left — being in it *is* being in the organization — so membership is kept
+    where membership is decided, and read back here rather than depended upon.
+    """
+    row = await store.find_one("rooms", {"org_id": org_id, "is_default": True})
+    if row:
+        return row
+    room = {
+        "id": ident(),
+        "user_id": owner_id,
+        "name": "All members",
+        "is_default": True,
+        "org_id": org_id,
+        "created_by": owner_id,
+        "member_ids": [],
+        "agents": [],
+        "created": now(),
+    }
+    try:
+        await store.insert("rooms", room)
+    except DuplicateKeyError:
+        # Two members arriving at once; the index says which room won.
+        return await store.find_one("rooms", {"org_id": org_id, "is_default": True})
+    return room
+
+
+async def org_room_owner(org_id: str, fallback: str) -> str:
+    """Who holds the room every member is in: the oldest admin there is."""
+    admins = await store.find_many(
+        "org_memberships",
+        {"org_id": org_id, "status": "active", "role": "admin"},
+        sort=[("joined", 1)],
+        limit=1,
+    )
+    return admins[0]["user_id"] if admins else fallback
+
+
+async def join_org_room(org_id: str, user_id: str) -> None:
+    room = await org_room(org_id, await org_room_owner(org_id, user_id))
+    await store.update_where(
+        "rooms", {"id": room["id"]}, {"$addToSet": {"member_ids": user_id}}
+    )
+
+
 async def org_member(org_id: str, user_id: str) -> dict[str, Any]:
     row = await membership_of(user_id)
     if not row or row["org_id"] != org_id:
@@ -1173,6 +1222,8 @@ async def approve_org_member(user_id: str, p: Principal = Depends(principal)):
             row["id"],
             {"status": "active", "joined": now(), "approved_by": p.user_id},
         )
+        # Being let in is being in the room everybody is in.
+        await join_org_room(membership["org_id"], user_id)
         row = await membership_of(user_id)
     names = await user_names({user_id})
     return membership_payload(row, names)
@@ -3805,6 +3856,11 @@ def room_payload(room: dict[str, Any]) -> dict[str, Any]:
 @app.get("/api/v1/rooms")
 async def list_rooms(p: Principal = Depends(principal)):
     await store.default_room(p.user_id, ident(), now())
+    # The same self-repair for the organization's room: an organization founded before
+    # there was one, or a membership that predates it, still lands in it here.
+    membership = await membership_of(p.user_id)
+    if membership and membership["status"] == "active":
+        await join_org_room(membership["org_id"], p.user_id)
     return {"items": [room_payload(r) for r in await visible_rooms(p.user_id)]}
 
 
@@ -3926,6 +3982,16 @@ def shared_room(room: dict[str, Any]) -> None:
         fail(409, "room.personal", "a personal room has no members or added agents")
 
 
+def not_the_default_room(room: dict[str, Any]) -> None:
+    """Its membership is the organization's, so it is not edited a person at a time."""
+    if room.get("is_default"):
+        fail(
+            409,
+            "room.default",
+            "everyone in the organization is in this room",
+        )
+
+
 @app.post("/api/v1/rooms/{room_id}/members", status_code=201)
 async def add_room_member(
     room_id: str, body: RoomMemberAdd, p: Principal = Depends(principal)
@@ -3933,6 +3999,7 @@ async def add_room_member(
     """Invite somebody from the same organization. Any member may."""
     room = await visible_room(room_id, p)
     shared_room(room)
+    not_the_default_room(room)
     member = await membership_of(body.user_id)
     if not member or member["org_id"] != room["org_id"] or member["status"] != "active":
         fail(404, "org.member_not_found", "member not found")
@@ -3953,6 +4020,7 @@ async def remove_room_member(
     """
     room = await visible_room(room_id, p)
     shared_room(room)
+    not_the_default_room(room)
     if user_id != p.user_id and not await may_manage_room(room, p):
         fail(403, "room.forbidden", "only the room's owner or an admin can do this")
     if user_id not in room.get("member_ids", []):

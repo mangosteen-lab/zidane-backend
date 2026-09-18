@@ -88,6 +88,13 @@ class MongoStore:
         await self.db.rooms.create_index([("member_ids", ASCENDING)])
         await self.db.rooms.create_index([("agents.agent_id", ASCENDING)])
         await self.db.rooms.create_index([("org_id", ASCENDING)])
+        # One default room per organization, whoever asks for it first. Personal default
+        # rooms carry no `org_id` at all, so the filter leaves them out of this.
+        await self.db.rooms.create_index(
+            [("org_id", ASCENDING), ("is_default", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"org_id": {"$type": "string"}, "is_default": True},
+        )
         # The unique index is the rule that a person belongs to at most one organization:
         # a pending request counts, so nobody can wait on two at once.
         await self.db.org_memberships.create_index(

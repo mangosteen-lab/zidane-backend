@@ -138,6 +138,86 @@ def test_an_organization_admits_people_through_an_approved_invite(client) -> Non
     )
 
 
+def test_an_organization_has_one_room_everybody_is_in(client) -> None:
+    """Founded with the organization, joined on approval, and never left or deleted."""
+    ada, ada_id = person(client, "ada")
+    bob, bob_id = person(client, "bob")
+    client.post("/api/v1/orgs", headers=ada, json={"name": "Everyone"})
+
+    rooms = client.get("/api/v1/rooms", headers=ada).json()["items"]
+    default = [item for item in rooms if item["org_id"] and item["is_default"]]
+    assert len(default) == 1
+    room_id = default[0]["room_id"]
+    assert default[0]["owner_id"] == ada_id
+    # Founding one is being in it; nobody else is yet.
+    assert [
+        member["user_id"]
+        for member in client.get(f"/api/v1/rooms/{room_id}", headers=ada).json()[
+            "members"
+        ]
+    ] == [ada_id]
+
+    invite = client.post("/api/v1/org/invites", headers=ada).json()["code"]
+    client.post(f"/api/v1/invites/{invite}/accept", headers=bob)
+    # Waiting to be let in is not being in the room either.
+    assert client.get(f"/api/v1/rooms/{room_id}", headers=bob).status_code == 404
+    client.post(f"/api/v1/org/members/{bob_id}/approve", headers=ada)
+    assert sorted(
+        member["user_id"]
+        for member in client.get(f"/api/v1/rooms/{room_id}", headers=bob).json()[
+            "members"
+        ]
+    ) == sorted([ada_id, bob_id])
+
+    # Its membership is the organization's, so it is not edited a person at a time.
+    assert (
+        code(client.delete(f"/api/v1/rooms/{room_id}/members/{bob_id}", headers=bob))
+        == "room.default"
+    )
+    assert (
+        code(
+            client.post(
+                f"/api/v1/rooms/{room_id}/members",
+                headers=ada,
+                json={"user_id": bob_id},
+            )
+        )
+        == "room.default"
+    )
+    # And it cannot be deleted, by its owner or by an admin.
+    assert (
+        code(client.delete(f"/api/v1/rooms/{room_id}", headers=ada)) == "room.default"
+    )
+
+    # It is a room otherwise: people talk in it and bring their own agents in.
+    with client.websocket_connect("/ws/agent") as ws:
+        agent = register(ws, client, bob, "everybot")
+        assert (
+            client.post(
+                f"/api/v1/rooms/{room_id}/agents", headers=bob, json={"agent_id": agent}
+            ).status_code
+            == 201
+        )
+        topic = client.post(
+            f"/api/v1/rooms/{room_id}/topics",
+            headers=ada,
+            json={"text": "@everybot hello all"},
+        ).json()
+        assert topic["deliveries"] == [agent]
+
+    # Leaving the organization takes them out of it; the room itself stays.
+    assert (
+        client.delete(f"/api/v1/org/members/{bob_id}", headers=bob).status_code == 200
+    )
+    assert [
+        member["user_id"]
+        for member in client.get(f"/api/v1/rooms/{room_id}", headers=ada).json()[
+            "members"
+        ]
+    ] == [ada_id]
+    assert client.get(f"/api/v1/rooms/{room_id}", headers=bob).status_code == 404
+
+
 def test_a_shared_room_lets_members_work_with_each_others_agents(client) -> None:
     """Anyone in the room may mention an agent in it; only its owner may add it."""
     ada, ada_id = person(client, "ada")
