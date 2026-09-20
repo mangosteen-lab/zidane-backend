@@ -3655,3 +3655,182 @@ def test_an_http_connector_works_with_a_token_and_without_one(client) -> None:
     )
     assert refused.status_code == 400
     assert "API_BASE_URL" in refused.json()["detail"]["error"]["message"]
+
+
+def test_a_skill_may_follow_its_category_but_its_own_setting_wins(client) -> None:
+    """A category is a default for the skills that ask for one, never an override."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "cats@example.test", "password": "categories-pass-1"},
+        ).json()["access_token"]
+    }
+    worker_ws, agent_id = register_storage_agent(client, headers, "worker")
+    stranger_ws, other_id = register_storage_agent(client, headers, "stranger")
+
+    def content_for(name: str, category: str | None) -> str:
+        # The shape a real SKILL.md uses: what the skill records about itself is filed
+        # under `metadata:`, one level down from its name and description.
+        declared = f"name: {name}\ndescription: Does {name}.\n"
+        if category:
+            declared += f"\nmetadata:\n  category: {category}\n  connectors: github\n"
+        return f"---\n{declared}---\n# {name}\n"
+
+    def add(name: str, category: str | None, scope: dict) -> str:
+        response = client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={"name": name, "content": content_for(name, category), **scope},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["skill_id"]
+
+    def shared_with(ws, agent: str) -> set[str]:
+        """The skills an account sync actually hands this agent."""
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(
+                client.post, f"/api/v1/agents/{agent}/account-sync", headers=headers
+            )
+            command = agent_receive(ws)
+            assert command["operation"] == "account.refresh"
+            names = {item["name"] for item in command["skills"]}
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": command["request_id"],
+                    "ok": True,
+                    "result": {},
+                }
+            )
+            assert pending.result(timeout=5).status_code == 200
+        return names
+
+    try:
+        follows = add("deploy", "ops", {"visibility": "category"})
+        add("rollback", "ops", {"visibility": "category"})
+        # An opinion of its own, in the category that is about to be narrowed.
+        add("audit", "ops", {"visibility": "all"})
+        add("notes", None, {"visibility": "all"})
+
+        # A category is not a record somebody creates: it exists because skills say
+        # they are in it. `following` counts the ones a change would actually move.
+        listed = client.get("/api/v1/skill-categories", headers=headers).json()["items"]
+        assert listed == [
+            {
+                "name": "ops",
+                "skills": 3,
+                "following": 2,
+                "visibility": "all",
+                "agent_ids": [],
+            }
+        ]
+
+        # Nobody has narrowed it yet, so deferring to it is as good as saying "all".
+        assert shared_with(stranger_ws, other_id) == {
+            "deploy",
+            "rollback",
+            "audit",
+            "notes",
+        }
+
+        narrowed = client.put(
+            "/api/v1/skill-categories/ops",
+            headers=headers,
+            json={"visibility": "selected", "agent_ids": [agent_id]},
+        )
+        assert narrowed.status_code == 200
+        # The two that defer. The one with a visibility of its own is not affected and
+        # is not counted, so narrowing a category nothing follows reads as the no-op
+        # it is instead of looking like it worked.
+        assert narrowed.json()["following"] == 2
+
+        # The chosen agent still gets everything; the other loses only what defers.
+        assert shared_with(worker_ws, agent_id) == {
+            "deploy",
+            "rollback",
+            "audit",
+            "notes",
+        }
+        assert shared_with(stranger_ws, other_id) == {"audit", "notes"}
+
+        # A skill's own setting outranks the category, which is the whole point of
+        # being able to set one per skill.
+        client.put(
+            f"/api/v1/skills/{follows}",
+            headers=headers,
+            json={
+                "name": "deploy",
+                "content": content_for("deploy", "ops"),
+                "visibility": "all",
+            },
+        )
+        assert "deploy" in shared_with(stranger_ws, other_id)
+        assert (
+            client.get("/api/v1/skill-categories", headers=headers).json()["items"][0][
+                "following"
+            ]
+            == 1
+        )
+
+        # A skill cannot follow a category it is not in: refused where it is written,
+        # rather than quietly reaching no agent at all.
+        refused = client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={
+                "name": "orphan",
+                "content": content_for("orphan", None),
+                "visibility": "category",
+            },
+        )
+        assert refused.status_code == 400
+        assert refused.json()["detail"]["error"]["code"] == "skill.no_category"
+
+        # Ticking "apply to every skill" is the bridge between the two levels: it
+        # switches the holdouts to following, in the same action.
+        adopted = client.put(
+            "/api/v1/skill-categories/ops",
+            headers=headers,
+            json={
+                "visibility": "selected",
+                "agent_ids": [agent_id],
+                "adopt_all": True,
+            },
+        )
+        assert adopted.status_code == 200
+        # `audit` stated its own visibility and `deploy` was switched back to "all"
+        # earlier; both now follow, and the answer says how many it moved.
+        assert adopted.json()["adopted"] == 2
+        assert adopted.json()["following"] == 3
+        assert shared_with(stranger_ws, other_id) == {"notes"}
+        assert {
+            item["name"]: item["visibility"]
+            for item in client.get("/api/v1/skills", headers=headers).json()["items"]
+        } == {
+            "deploy": "category",
+            "rollback": "category",
+            "audit": "category",
+            "notes": "all",
+        }
+
+        # A category written by hand at the top level counts too: being strict about
+        # where it sits would only produce a skill that silently has none.
+        client.post(
+            "/api/v1/skills",
+            headers=headers,
+            json={
+                "name": "hand-written",
+                "content": "---\nname: hand-written\ncategory: ops\n---\n# hand\n",
+                "visibility": "category",
+            },
+        )
+        assert {
+            item["name"]: item["skills"]
+            for item in client.get("/api/v1/skill-categories", headers=headers).json()[
+                "items"
+            ]
+        } == {"ops": 4}
+    finally:
+        worker_ws.__exit__(None, None, None)
+        stranger_ws.__exit__(None, None, None)

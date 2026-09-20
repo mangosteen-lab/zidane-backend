@@ -71,6 +71,11 @@ class MongoStore:
         await self.db.config_maps.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
+        # A category is named by the skills that declare it; this row holds only the
+        # visibility somebody set for it, so there is one per category at most.
+        await self.db.skill_categories.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
+        )
         await self.db.connectors.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )

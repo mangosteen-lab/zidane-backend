@@ -513,6 +513,31 @@ class AccountScope(BaseModel):
     agent_ids: list[str] = Field(default_factory=list, max_length=500)
 
 
+class CategoryWrite(AccountScope):
+    """Setting a category's visibility, and optionally making its skills follow it.
+
+    `adopt_all` is the bridge between the two levels. Sharing a category reaches only
+    the skills that defer to it, which is right — a per-skill setting has to outrank a
+    default or it is not a setting. But somebody who has just narrowed a category
+    usually means all of it, so this switches the rest over in the same action instead
+    of making them open each skill. It is off by default, because it discards a
+    per-skill choice somebody made deliberately.
+    """
+
+    adopt_all: bool = False
+
+
+class SkillScope(AccountScope):
+    """A skill's own, which may defer to the category its frontmatter declares.
+
+    Only a skill has this fourth state, because only a skill has a category. `category`
+    means "no opinion of my own"; anything else is an opinion and outranks whatever the
+    category says, which is the whole point of being able to set one per skill.
+    """
+
+    visibility: Literal["all", "selected", "none", "category"] = "all"
+
+
 class Mapping(AccountScope):
     """A config map: ordinary values inline, secret values by name only.
 
@@ -582,7 +607,7 @@ class KnowledgeAssetWrite(BaseModel):
     content_type: str = Field(default="application/octet-stream", max_length=120)
 
 
-class SkillWrite(AccountScope):
+class SkillWrite(SkillScope):
     name: str = Field(min_length=1, max_length=120)
     content: str = Field(min_length=1, max_length=1_000_000)
 
@@ -778,6 +803,7 @@ def account_skill_payload(
     payload = {
         "skill_id": row["id"],
         "name": row["name"],
+        "category": skill_repository.skill_category(row.get("content", "")),
         "size_bytes": len(row["content"].encode()),
         "visibility": row.get("visibility", "all"),
         "agent_ids": row.get("agent_ids", []),
@@ -803,14 +829,47 @@ async def unique_account_name(
         fail(409, f"{code}.duplicate_name", f"a {label} named {name} already exists")
 
 
-def visible_to_agent(row: dict[str, Any], agent_id: str) -> bool:
-    """Account resources are visible to every agent unless the owner narrows them."""
+def visible_to_agent(
+    row: dict[str, Any],
+    agent_id: str,
+    categories: dict[str, dict[str, Any]] | None = None,
+) -> bool:
+    """Account resources are visible to every agent unless the owner narrows them.
+
+    A skill may answer `category` instead, meaning it has no opinion and defers to the
+    one its frontmatter declares. Anything else it says outranks the category, which is
+    what makes a per-skill setting worth having: a category is a default for the skills
+    that want one, never an override of the skills that do not.
+
+    Three states resolve here, and the difference matters:
+
+    - the skill names a category nobody has narrowed — visible, like any other resource
+      the owner has not restricted;
+    - the skill names a category that has been narrowed — whatever that category says;
+    - the skill defers but names no category at all — visible to nothing. It delegated
+      the decision and there is no delegate, so there is no permission to inherit.
+      Inventing one would be guessing, and what it is guessing about is a credential.
+    """
     visibility = row.get("visibility", "all")
+    if visibility == "category":
+        name = skill_repository.skill_category(row.get("content", ""))
+        if not name:
+            return False
+        row = (categories or {}).get(name) or {"visibility": "all"}
+        visibility = row.get("visibility", "all")
     if visibility == "all":
         return True
     if visibility == "selected":
         return agent_id in (row.get("agent_ids") or [])
     return False
+
+
+async def category_visibility(user_id: str) -> dict[str, dict[str, Any]]:
+    """Every category this account has narrowed, by name. Absent means unnarrowed."""
+    return {
+        row["name"]: row
+        for row in await store.find_many("skill_categories", {"user_id": user_id})
+    }
 
 
 def account_scope_fields(body: AccountScope) -> dict[str, Any]:
@@ -835,6 +894,24 @@ async def validate_account_scope(body: AccountScope, user_id: str) -> None:
         agent = await store.find_one("agents", {"id": agent_id})
         if not agent or agent["user_id"] != user_id:
             fail(404, "agent.not_found", "agent not found")
+
+
+def validate_skill_scope(body: SkillWrite) -> None:
+    """A skill can only follow a category it is actually in.
+
+    Refused at the point of writing rather than resolved later, because the two are
+    edited in the same form: saying so here is a sentence somebody can act on, where
+    the alternative is a skill that quietly reaches no agent at all.
+    """
+    if body.visibility != "category":
+        return
+    if not skill_repository.skill_category(body.content):
+        fail(
+            400,
+            "skill.no_category",
+            "this skill follows its category, but its frontmatter declares none — "
+            "add a `category:` line, or give the skill a visibility of its own",
+        )
 
 
 async def shared_account_row(
@@ -3948,6 +4025,102 @@ async def list_account_skills(p: Principal = Depends(principal)):
     return {"items": [account_skill_payload(row) for row in rows]}
 
 
+@app.get("/api/v1/skill-categories")
+async def list_skill_categories(p: Principal = Depends(principal)):
+    """Every category the account's skills declare, and what it is shared with.
+
+    A category is not a record somebody creates — it exists because skills say they are
+    in it, and stops existing when the last one stops saying so. What is stored is only
+    the visibility set for a name, so this reads the names off the skills and joins the
+    stored rows onto them. `following` is how many skills in the category actually defer
+    to it, which is the number that says whether changing it will do anything.
+    """
+    rows = await store.find_many("skills", {"user_id": p.user_id})
+    stored = await category_visibility(p.user_id)
+    found: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        name = skill_repository.skill_category(row.get("content", ""))
+        if not name:
+            continue
+        item = found.setdefault(
+            name,
+            {
+                "name": name,
+                "skills": 0,
+                "following": 0,
+                "visibility": stored.get(name, {}).get("visibility", "all"),
+                "agent_ids": stored.get(name, {}).get("agent_ids", []),
+            },
+        )
+        item["skills"] += 1
+        if row.get("visibility") == "category":
+            item["following"] += 1
+    return {"items": sorted(found.values(), key=lambda item: item["name"].lower())}
+
+
+@app.put("/api/v1/skill-categories/{name}")
+async def set_skill_category_visibility(
+    name: str, body: CategoryWrite, p: Principal = Depends(principal)
+):
+    """Share a whole category, for the skills that follow it.
+
+    On its own this changes nothing about a skill that states its own visibility — that
+    is the point of a default. `adopt_all` says to switch those skills to following as
+    well, which is what somebody usually means when they narrow a category; it is
+    asked for explicitly because it throws away a choice made per skill.
+
+    The answer says how many skills the change actually reaches, so narrowing a
+    category that nothing follows reads as the no-op it is instead of looking like it
+    worked.
+    """
+    category = (name or "").strip()[:120]
+    if not category:
+        fail(400, "category.invalid_name", "a category name is required")
+    await validate_account_scope(body, p.user_id)
+    existing = await store.find_one(
+        "skill_categories", {"user_id": p.user_id, "name": category}
+    )
+    fields = {**account_scope_fields(body), "updated": now()}
+    if existing:
+        await store.update("skill_categories", existing["id"], fields)
+    else:
+        await store.insert(
+            "skill_categories",
+            {
+                "id": ident(),
+                "user_id": p.user_id,
+                "name": category,
+                "created": now(),
+                **fields,
+            },
+        )
+    mine = [
+        row
+        for row in await store.find_many("skills", {"user_id": p.user_id})
+        if skill_repository.skill_category(row.get("content", "")) == category
+    ]
+    adopted = 0
+    if body.adopt_all:
+        for row in mine:
+            if row.get("visibility") == "category":
+                continue
+            await store.update(
+                "skills",
+                row["id"],
+                {"visibility": "category", "agent_ids": [], "updated": now()},
+            )
+            adopted += 1
+    following = sum(
+        1 for row in mine if body.adopt_all or row.get("visibility") == "category"
+    )
+    return {
+        "name": category,
+        "following": following,
+        "adopted": adopted,
+        **account_scope_fields(body),
+    }
+
+
 @app.get("/api/v1/skills/{skill_id}")
 async def get_account_skill(skill_id: str, p: Principal = Depends(principal)):
     row = await store.find_one("skills", {"id": skill_id})
@@ -3959,6 +4132,7 @@ async def get_account_skill(skill_id: str, p: Principal = Depends(principal)):
 
 @app.post("/api/v1/skills", status_code=201)
 async def create_account_skill(body: SkillWrite, p: Principal = Depends(principal)):
+    validate_skill_scope(body)
     await validate_account_scope(body, p.user_id)
     await unique_account_name("skills", body.name, p.user_id, "skill", "skill")
     timestamp = now()
@@ -3984,6 +4158,7 @@ async def update_account_skill(
     if not row:
         fail(404, "skill.not_found", "skill not found")
     owner(row["user_id"], p)
+    validate_skill_scope(body)
     await validate_account_scope(body, p.user_id)
     await unique_account_name(
         "skills", body.name, p.user_id, "skill", "skill", exclude_id=skill_id
@@ -4590,8 +4765,10 @@ async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[d
     channel alone. The caller is responsible for clearing them afterwards.
     """
     skills, configs, knowledge, connectors = [], [], [], []
+    # Read once: a skill that defers resolves against these, and only a skill can.
+    categories = await category_visibility(user_id)
     for row in await store.find_many("skills", {"user_id": user_id}):
-        if visible_to_agent(row, agent_id):
+        if visible_to_agent(row, agent_id, categories):
             skills.append(
                 {
                     "source_id": row["id"],

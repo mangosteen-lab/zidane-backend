@@ -72,6 +72,54 @@ def _frontmatter_value(block: str, key: str) -> str:
     return ""
 
 
+def _metadata_value(block: str, key: str) -> str:
+    """A key inside the frontmatter's `metadata:` mapping.
+
+    One level down and no further. This is not a YAML parser and must not become one:
+    it reads the handful of scalars a SKILL.md files under `metadata`, and anything it
+    does not understand reads as absent rather than as an error.
+    """
+    lines = block.splitlines()
+    for index, line in enumerate(lines):
+        name, separator, rest = line.partition(":")
+        if not separator or name[:1].isspace() or name.strip() != "metadata":
+            continue
+        if rest.strip():
+            # `metadata: something` is a scalar, not the mapping we are looking into.
+            return ""
+        for nested in lines[index + 1 :]:
+            if not nested.strip():
+                continue
+            if not nested[:1].isspace():
+                break
+            child, child_separator, value = nested.partition(":")
+            if child_separator and child.strip() == key:
+                return value.strip().strip("\"'")
+        return ""
+    return ""
+
+
+def skill_category(content: str) -> str:
+    """The category a SKILL.md declares, or "" for one that declares none.
+
+    It lives in the file rather than in a column of its own, so the file stays the thing
+    that describes the skill: a branch, an agent's copy and the account row cannot
+    disagree about which category a skill is in, and moving one between categories is an
+    edit to the skill rather than a second step somebody has to remember.
+
+    `metadata.category` is where it belongs, beside the other things a skill records
+    about itself. A top-level `category:` is accepted too, because somebody writing one
+    by hand will reach for that and being strict about it would only produce a skill
+    that silently has no category.
+    """
+    block = FRONTMATTER_BLOCK.match(content or "")
+    if not block:
+        return ""
+    body = block.group(1)
+    found = _metadata_value(body, "category") or _frontmatter_value(body, "category")
+    return found[:120]
+
+
 def skill_identity(content: str) -> str:
     """The id a SKILL.md declares, the way a knowledge article declares its own.
 
