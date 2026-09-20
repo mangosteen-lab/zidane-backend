@@ -211,9 +211,24 @@ def _auth_headers(remote: dict[str, Any], token: str) -> dict[str, str]:
 
 
 def _fail_for(response: httpx.Response, action: str) -> RepositoryError:
-    if response.status_code in {401, 403}:
+    # 401 and 403 are worth telling apart: one is a credential the host would not accept
+    # at all, the other a credential it accepted and then found insufficient. They are
+    # fixed in different places — reissue the token, or widen its scope — and a message
+    # covering both sends people to check the half that was already fine.
+    if response.status_code == 401:
         return RepositoryError(
-            403, "repository.forbidden", f"the token was refused while {action}"
+            403,
+            "repository.unauthorized",
+            f"the token was rejected while {action} — it is expired, revoked, or not a"
+            " token for this host",
+        )
+    if response.status_code == 403:
+        return RepositoryError(
+            403,
+            "repository.forbidden",
+            f"the token was refused while {action} — it is valid but lacks write access"
+            " to this repository (a GitHub fine-grained token needs Contents: Read and"
+            " write; a GitLab token needs the api or write_repository scope)",
         )
     if response.status_code == 404:
         return RepositoryError(404, "repository.not_found", f"not found while {action}")
@@ -314,6 +329,18 @@ class SkillRepository:
         binaries: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """`files` are text; `binaries` are base64, because an image is not text."""
+        if not self.token:
+            # A public repository reads fine unauthenticated, so it saves without a token
+            # and its branch list fills in — everything looks connected right up until
+            # the first write, which the provider answers with a 401. Reported from
+            # there it reads as a token being rejected, sending people to reissue a
+            # token they never had. Writing always needs one; say so before asking.
+            raise RepositoryError(
+                400,
+                "repository.token_required",
+                "exporting commits to the repository, which always needs an access"
+                " token — add one in the repository settings, public or not",
+            )
         binaries = binaries or {}
         client = await self._open()
         try:

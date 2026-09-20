@@ -39,3 +39,44 @@ def test_account_visibility_defaults_to_every_agent() -> None:
     assert not visible_to_agent(
         {"visibility": "none", "agent_ids": ["agent-1"]}, "agent-1"
     )
+
+
+def test_exporting_without_a_token_says_so_rather_than_blaming_one() -> None:
+    """A public repository saves with no token, so the failure must name that.
+
+    Reading one needs no credential, so the connection looks healthy and the branch
+    list fills in; the first commit is then answered with a 401, which reported as
+    "the token was refused" sends people to reissue a token they never had.
+    """
+    import asyncio
+
+    import pytest
+
+    from app import skill_repository
+
+    remote = skill_repository.SkillRepository(
+        "https://gitlab.example.test/group/notes", token=""
+    )
+    with pytest.raises(skill_repository.RepositoryError) as caught:
+        asyncio.run(remote.push("dev", "main", {"skills/a.md": "x"}, "message"))
+    assert caught.value.code == "repository.token_required"
+    assert caught.value.status == 400
+
+
+def test_a_rejected_token_and_an_insufficient_one_read_differently() -> None:
+    """401 and 403 are fixed in different places, so they cannot share a message."""
+    import httpx
+
+    from app import skill_repository
+
+    request = httpx.Request("POST", "https://example.test")
+    unauthorized = skill_repository._fail_for(
+        httpx.Response(401, request=request), "committing to dev"
+    )
+    forbidden = skill_repository._fail_for(
+        httpx.Response(403, request=request), "committing to dev"
+    )
+    assert unauthorized.code == "repository.unauthorized"
+    assert "expired, revoked" in unauthorized.message
+    assert forbidden.code == "repository.forbidden"
+    assert "write access" in forbidden.message
