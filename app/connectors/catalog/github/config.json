@@ -1,8 +1,8 @@
 {
   "template": "github",
-  "version": "2026.09.1",
+  "version": "2026.09.2",
   "title": "GitHub",
-  "description": "Issues, pull requests, reviews, releases and Actions runs through the gh CLI.",
+  "description": "Issues, pull requests, reviews, releases and Actions runs through the gh CLI, and optionally clone over SSH with a deploy key.",
   "category": "Development",
   "recommended": true,
   "inputs": [
@@ -11,7 +11,7 @@
       "label": "Personal access token",
       "secret": true,
       "required": true,
-      "help": "GitHub \u2192 Settings \u2192 Developer settings \u2192 Personal access tokens \u2192 Fine-grained tokens. Grant the repositories this agent should reach, with Contents: Read, Issues: Read and write, and Pull requests: Read and write. A classic token needs the `repo` scope.",
+      "help": "GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens. Grant the repositories this agent should reach, with Contents: Read, Issues: Read and write, and Pull requests: Read and write. A classic token needs the `repo` scope.",
       "pattern": "^(gh[ps]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})$"
     },
     {
@@ -20,13 +20,46 @@
       "required": false,
       "default": "github.com",
       "example": "github.example.com",
-      "help": "Leave as github.com unless this is GitHub Enterprise Server. The connector also uses it to rewrite git@<host>: URLs to https, so an SSH-style clone works with the token."
+      "help": "Leave as github.com unless this is GitHub Enterprise Server. It is the host for the API, and the default for SSH as well."
+    },
+    {
+      "key": "GH_SSH_KEY",
+      "label": "SSH private key",
+      "secret": true,
+      "multiline": true,
+      "required": false,
+      "help": "Optional. Only needed to clone over SSH — without it the connector rewrites git@ URLs to HTTPS and uses the token, which is enough for most work. Paste the whole OpenSSH private key, BEGIN and END lines included. Prefer a deploy key scoped to the repositories this agent needs, read-only unless it must push. It must have no passphrase: nothing can type one.",
+      "pattern": "^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]+-----END [A-Z0-9 ]*PRIVATE KEY-----$"
+    },
+    {
+      "key": "GH_SSH_HOST",
+      "label": "SSH host",
+      "required": false,
+      "example": "ssh.github.com",
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$",
+      "help": "Only if SSH answers somewhere other than the GitHub host above — github.com reaches port 443 as ssh.github.com, and an Enterprise instance sometimes separates the two. Leave empty to use the GitHub host."
+    },
+    {
+      "key": "GH_SSH_PORT",
+      "label": "SSH port",
+      "required": false,
+      "example": "443",
+      "pattern": "^[0-9]{1,5}$",
+      "help": "Leave empty for 22, unless the host listens elsewhere. Use 443 with ssh.github.com where a firewall blocks 22. Set here rather than in the URL, so both git@host: and ssh://…:port/ forms work."
+    },
+    {
+      "key": "GH_SSH_KNOWN_HOSTS",
+      "label": "Host public key",
+      "multiline": true,
+      "required": false,
+      "example": "github.com ssh-ed25519 AAAAC3Nz…",
+      "help": "Optional but worth setting: one line from the host's known_hosts, or `ssh-keyscan -p PORT HOST`. With it the host is verified on every connection; without it the first connection is trusted blind."
     }
   ],
   "verify": {
     "shell": {
-      "command": "gh auth status",
-      "timeout_seconds": 20
+      "command": "gh auth status || exit 1\n# The SSH half is optional, so it is read from the environment rather than\n# interpolated: a ${…} in a probe must resolve or the whole check reports\n# `unconfigured`, which would take the token check down with it.\n[ -n \"${GH_SSH_KEY:-}\" ] || exit 0\nk=\"$TMPDIR/gh_ssh_key\"; kh=\"$TMPDIR/gh_known_hosts\"; : > \"$kh\"\nprintf '%s\\n' \"$GH_SSH_KEY\" > \"$k\"; chmod 600 \"$k\"\n[ -n \"${GH_SSH_KNOWN_HOSTS:-}\" ] && printf '%s\\n' \"$GH_SSH_KNOWN_HOSTS\" > \"$kh\"\nstrict=accept-new; [ -s \"$kh\" ] && strict=yes\nhost=\"${GH_SSH_HOST:-${GH_HOST:-github.com}}\"\n# GitHub answers a successful -T with exit 1 and \"does not provide shell access\",\n# so the outcome is read from the message rather than the status.\nout=$(ssh -i \"$k\" -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=\"$kh\" -o StrictHostKeyChecking=\"$strict\" -o ConnectTimeout=10 -p \"${GH_SSH_PORT:-22}\" -T \"git@$host\" 2>&1) || true\ncase \"$out\" in\n  *\"Permission denied\"*|*\"Authentication failed\"*|*\"Too many authentication\"*)\n    echo \"the token is fine, but $host did not accept the SSH key: $out\" >&2; exit 1;;\n  *\"Host key verification failed\"*|*\"REMOTE HOST IDENTIFICATION HAS CHANGED\"*)\n    echo \"the host key does not match what is pinned: $out\" >&2; exit 1;;\n  *\"Could not resolve\"*|*\"Connection refused\"*|*\"Connection timed out\"*|*\"No route to host\"*)\n    echo \"could not reach $host over SSH: $out\" >&2; exit 1;;\nesac\necho \"token accepted; ${out:-$host accepted the SSH key}\"",
+      "timeout_seconds": 40
     },
     "interval_minutes": 720
   },
@@ -38,8 +71,10 @@
   },
   "requires": {
     "commands": [
-      "gh"
+      "gh",
+      "git",
+      "ssh"
     ],
-    "install": "The gh CLI is expected on PATH. If it is missing, an agent can install it unprivileged into ~/.local/bin, which persists across conversations."
+    "install": "The gh CLI is expected on PATH. If it is missing, an agent can install it unprivileged into ~/.local/bin, which persists across conversations. `ssh` is only needed if you set an SSH key below."
   }
 }

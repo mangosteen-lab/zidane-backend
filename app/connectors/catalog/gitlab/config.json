@@ -1,8 +1,8 @@
 {
   "template": "gitlab",
-  "version": "2026.09.1",
+  "version": "2026.09.2",
   "title": "GitLab",
-  "description": "Merge requests, issues, pipelines and repositories through the glab CLI, on gitlab.com or your own instance.",
+  "description": "Merge requests, issues, pipelines and repositories through the glab CLI, on gitlab.com or your own instance, and optionally clone over SSH with a deploy key.",
   "category": "Development",
   "recommended": false,
   "inputs": [
@@ -13,15 +13,48 @@
       "default": "https://gitlab.com",
       "example": "https://gitlab.example.com",
       "pattern": "^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
-      "help": "The base URL only \u2014 no trailing slash and no /api suffix. Leave it as gitlab.com unless this is a self-hosted instance. http:// is accepted because an internal instance often has no TLS, but the token is then readable by anything on the network path: use https wherever it exists."
+      "help": "The base URL only — no trailing slash and no /api suffix. Leave it as gitlab.com unless this is a self-hosted instance. http:// is accepted because an internal instance often has no TLS, but the token is then readable by anything on the network path: use https wherever it exists."
     },
     {
       "key": "GITLAB_TOKEN",
       "label": "Personal access token",
       "secret": true,
       "required": true,
-      "help": "GitLab \u2192 your avatar \u2192 Edit profile \u2192 Access tokens \u2192 Add new token. Grant the `api` scope to read and comment, and `write_repository` as well if agents should push. A project or group access token works too, and is narrower.",
+      "help": "GitLab → your avatar → Edit profile → Access tokens → Add new token. Grant the `api` scope to read and comment, and `write_repository` as well if agents should push. A project or group access token works too, and is narrower.",
       "pattern": "^[A-Za-z0-9_-]{20,}$"
+    },
+    {
+      "key": "GITLAB_SSH_KEY",
+      "label": "SSH private key",
+      "secret": true,
+      "multiline": true,
+      "required": false,
+      "help": "Optional. Only needed to clone over SSH — without it the connector rewrites git@ URLs to HTTPS and uses the token, which is enough for most work. Paste the whole OpenSSH private key, BEGIN and END lines included. Prefer a deploy key scoped to the repositories this agent needs, read-only unless it must push. It must have no passphrase: nothing can type one. Note the health check below tests the token, not this key.",
+      "pattern": "^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]+-----END [A-Z0-9 ]*PRIVATE KEY-----$"
+    },
+    {
+      "key": "GITLAB_SSH_HOST",
+      "label": "SSH host",
+      "required": false,
+      "example": "gitlab.example.com",
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$",
+      "help": "Only if SSH answers somewhere other than the instance URL above — a self-hosted GitLab behind a load balancer often puts git on a separate name. Leave empty to use the host from the instance URL."
+    },
+    {
+      "key": "GITLAB_SSH_PORT",
+      "label": "SSH port",
+      "required": false,
+      "example": "2222",
+      "pattern": "^[0-9]{1,5}$",
+      "help": "Leave empty for 22, unless the host listens elsewhere — an Omnibus install behind a proxy commonly uses 2222. Set here rather than in the URL, so both git@host: and ssh://…:port/ forms work."
+    },
+    {
+      "key": "GITLAB_SSH_KNOWN_HOSTS",
+      "label": "Host public key",
+      "multiline": true,
+      "required": false,
+      "example": "gitlab.example.com ssh-ed25519 AAAAC3Nz…",
+      "help": "Optional but worth setting: one line from the host's known_hosts, or `ssh-keyscan -p PORT HOST`. With it the host is verified on every connection; without it the first connection is trusted blind."
     }
   ],
   "verify": {
@@ -47,7 +80,8 @@
     "commands": [
       "glab",
       "git",
-      "jq"
+      "jq",
+      "ssh"
     ]
   }
 }

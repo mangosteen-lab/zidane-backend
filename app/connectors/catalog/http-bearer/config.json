@@ -1,8 +1,8 @@
 {
   "template": "http-bearer",
-  "version": "2026.09",
-  "title": "HTTP API (bearer token)",
-  "description": "A generic starting point for any internal or third-party API that authenticates with a bearer token. Rename it after the service and fill in its real endpoints.",
+  "version": "2026.09.1",
+  "title": "HTTP API",
+  "description": "A generic starting point for any internal or third-party API. A bearer token if the service wants one, none if it does not. Rename it after the service, add values of your own, and replace the instructions with its real endpoints.",
   "category": "Generic / API",
   "recommended": false,
   "inputs": [
@@ -11,15 +11,15 @@
       "label": "Base URL",
       "required": true,
       "example": "https://api.example.com",
-      "pattern": "^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$",
-      "help": "Everything before the path, with no trailing slash. Must be https: a bearer token sent over plain http is readable in transit."
+      "pattern": "^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$",
+      "help": "Everything before the path, with no trailing slash. http:// is accepted because an internal service often has no TLS — but if you set a token below, use https: a bearer token sent over plain http is readable by anything on the network path."
     },
     {
       "key": "API_TOKEN",
       "label": "Bearer token",
       "secret": true,
-      "required": true,
-      "help": "Whatever this service calls an API key, access token, or personal token. It is sent as `Authorization: Bearer <token>`."
+      "required": false,
+      "help": "Optional — leave it empty for a service that needs no auth, and nothing is sent. Otherwise whatever this service calls an API key, access token, or personal token; it goes out as `Authorization: Bearer <token>`. For a service that wants a different header, add it as a value of your own once the connector exists."
     },
     {
       "key": "API_VERIFY_PATH",
@@ -27,8 +27,8 @@
       "required": true,
       "default": "/",
       "example": "/v1/me",
-      "pattern": "^/",
-      "help": "A read-only endpoint that returns 200 when the token is valid \u2014 often /me, /user, /v1/ping or /healthz. The agent calls this on a timer to notice a revoked or expired token before somebody depends on it."
+      "pattern": "^/[A-Za-z0-9._~/?=&%+-]*$",
+      "help": "A read-only endpoint that returns 200 — often /me, /user, /v1/ping or /healthz. The agent calls this on a timer, which is how a revoked token or an service that has stopped answering is noticed before somebody depends on it."
     }
   ],
   "verify": {

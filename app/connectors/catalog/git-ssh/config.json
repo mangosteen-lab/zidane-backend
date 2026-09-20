@@ -1,8 +1,8 @@
 {
   "template": "git-ssh",
-  "version": "2026.09",
+  "version": "2026.09.1",
   "title": "Git over SSH",
-  "description": "Clone, fetch and push to one git host with a deploy or account key \u2014 for repositories no token-based connector reaches. Name it after the host, since you can add one of these per host.",
+  "description": "Clone, fetch and push to one git host with a deploy or account key — for repositories no token-based connector reaches. Name it after the host, since you can add one of these per host.",
   "category": "Development",
   "recommended": false,
   "inputs": [
@@ -12,7 +12,7 @@
       "required": true,
       "example": "git.example.com",
       "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$",
-      "help": "The hostname only \u2014 no scheme, no port, no path. The port goes in its own field below."
+      "help": "The hostname only — no scheme, no port, no path. The port goes in its own field below."
     },
     {
       "key": "GIT_{NAME}_PORT",
@@ -21,7 +21,7 @@
       "default": "22",
       "example": "22222",
       "pattern": "^[0-9]{1,5}$",
-      "help": "Leave at 22 unless the host listens elsewhere. Set here rather than in the URL, so both git@host: and ssh://\u2026:port/ forms work."
+      "help": "Leave at 22 unless the host listens elsewhere. Set here rather than in the URL, so both git@host: and ssh://…:port/ forms work."
     },
     {
       "key": "GIT_{NAME}_USER",
@@ -36,14 +36,16 @@
       "label": "Private key",
       "secret": true,
       "required": true,
-      "help": "The whole OpenSSH private key, BEGIN and END lines included. Prefer a deploy key scoped to the repositories this agent needs, read-only unless it must push \u2014 an account key carries everything you can reach. It must have no passphrase: nothing can type one."
+      "help": "The whole OpenSSH private key, BEGIN and END lines included. Prefer a deploy key scoped to the repositories this agent needs, read-only unless it must push — an account key carries everything you can reach. It must have no passphrase: nothing can type one.",
+      "multiline": true
     },
     {
       "key": "GIT_{NAME}_KNOWN_HOSTS",
       "label": "Host public key",
       "required": false,
-      "example": "git.example.com ssh-ed25519 AAAAC3Nz\u2026",
-      "help": "Optional but worth setting: one line from the host's known_hosts, or `ssh-keyscan -p PORT HOST`. With it the host is verified on every connection; without it the first connection is trusted blind."
+      "example": "git.example.com ssh-ed25519 AAAAC3Nz…",
+      "help": "Optional but worth setting: one line from the host's known_hosts, or `ssh-keyscan -p PORT HOST`. With it the host is verified on every connection; without it the first connection is trusted blind.",
+      "multiline": true
     }
   ],
   "verify": {

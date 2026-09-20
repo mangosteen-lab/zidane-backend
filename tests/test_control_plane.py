@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -1354,7 +1355,6 @@ def test_account_resources_round_trip_through_a_git_repository(
             "secret_values": {"MODEL_TOKEN": "atl-secret"},
         },
     )
-
     # A token is required the first time, and is never handed back.
     assert (
         client.put(
@@ -3010,7 +3010,20 @@ def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> N
     assert {declared["key"] for declared in gitlab["inputs"]} == {
         "GITLAB_URL",
         "GITLAB_TOKEN",
+        # Cloning over SSH is optional and additive: the token alone is still a whole
+        # connector, so none of these may be required.
+        "GITLAB_SSH_KEY",
+        "GITLAB_SSH_HOST",
+        "GITLAB_SSH_PORT",
+        "GITLAB_SSH_KNOWN_HOSTS",
     }
+    for declared in gitlab["inputs"]:
+        if declared["key"].startswith("GITLAB_SSH_"):
+            assert not declared.get("required"), declared["key"]
+    # A key has newlines in it, and an <input> strips them out of a paste without
+    # saying so. The template declares the shape; the console draws a textarea for it.
+    key_field = next(d for d in gitlab["inputs"] if d["key"] == "GITLAB_SSH_KEY")
+    assert key_field["secret"] and key_field["multiline"]
     # Namespaced away from GitHub's, so an account can hold both. One value name has one
     # owner, and two forge connectors sharing GH_TOKEN would refuse to coexist.
     github = next(item for item in catalog if item["template"] == "github")
@@ -3456,3 +3469,189 @@ def test_a_template_with_a_name_token_can_be_added_more_than_once(client) -> Non
     # Punctuation in a name still yields a clean variable name.
     dotted = add("ci.internal", "ci.example.com", "22")
     assert "GIT_CI_INTERNAL_HOST" in dotted["normal_values"]
+
+
+def test_a_health_check_only_interpolates_values_that_are_always_set() -> None:
+    """A probe may name an optional value only where instantiation can prune it.
+
+    The agent refuses to run a probe until every `${NAME}` in it resolves — an unset
+    one is neither a failure to chase nor a pass to trust. So interpolating an optional
+    field takes the whole health check down for every connector that did not fill it
+    in, including the part that checks the service answers at all.
+
+    Two ways out, and no third. An optional credential may appear in the `auth` block
+    or in a header, which `without_unset_auth` removes when nothing supplies it. An
+    optional value anywhere else — the URL, the expected status — must instead be read
+    from the environment inside a shell probe (`$NAME`, or `${NAME:-default}`), which
+    the interpolation pass does not see.
+    """
+    from app.main import read_catalog
+
+    for slug, template in read_catalog().items():
+        verify = template.get("verify") or {}
+        if not verify:
+            continue
+        always_set = {
+            declared["key"]
+            for declared in template.get("inputs", [])
+            if declared.get("required") or declared.get("default")
+        }
+        probe = dict(verify.get("http") or {})
+        # What pruning can reach, and therefore what may name an optional value.
+        probe.pop("auth", None)
+        probe.pop("headers", None)
+        rest = {**verify, "http": probe} if verify.get("http") else verify
+        for name in re.findall(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", json.dumps(rest)):
+            assert name in always_set, (
+                f"{slug}'s health check interpolates {name} outside its auth block and "
+                "headers, where nothing can prune it — read it from the environment "
+                "inside a shell probe instead"
+            )
+
+
+def test_a_forge_connector_can_carry_an_ssh_key_without_needing_one(client) -> None:
+    """The SSH fields are additive: the token alone is still a whole connector."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "forgessh@example.test", "password": "forge-ssh-pass-1"},
+        ).json()["access_token"]
+    }
+    key = (
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        "b3BlbnNzaC1rZXktdjEAAAAA\n"
+        "-----END OPENSSH PRIVATE KEY-----"
+    )
+
+    # Token only: nothing SSH-shaped is stored, and the connector is complete.
+    plain = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "gitlab",
+            "name": "gitlab",
+            "values": {
+                "GITLAB_URL": "https://gitlab.example.com",
+                "GITLAB_TOKEN": "glpat-0123456789abcdefghij",
+                # The form posts every declared input, sending the ones nobody filled
+                # in as empty strings. None of them may be stored: an empty value would
+                # claim a name in the one-owner namespace for a feature not in use.
+                "GITLAB_SSH_KEY": "",
+                "GITLAB_SSH_HOST": "",
+                "GITLAB_SSH_PORT": "",
+                "GITLAB_SSH_KNOWN_HOSTS": "",
+            },
+        },
+    )
+    assert plain.status_code == 201, plain.text
+    assert [v["key"] for v in plain.json()["secret_values"]] == ["GITLAB_TOKEN"]
+    assert list(plain.json()["normal_values"]) == ["GITLAB_URL"]
+
+    # With a key: stored as a secret beside the token, and the host and port as
+    # ordinary values. A default is filled in for the port nobody typed.
+    with_key = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "github",
+            "name": "github",
+            "values": {
+                "GH_TOKEN": "ghp_" + "a" * 36,
+                "GH_SSH_KEY": key,
+                "GH_SSH_HOST": "ssh.github.com",
+                "GH_SSH_PORT": "443",
+            },
+        },
+    )
+    assert with_key.status_code == 201, with_key.text
+    body = with_key.json()
+    assert {v["key"] for v in body["secret_values"]} == {"GH_TOKEN", "GH_SSH_KEY"}
+    assert body["normal_values"]["GH_SSH_HOST"] == "ssh.github.com"
+    assert body["normal_values"]["GH_SSH_PORT"] == "443"
+
+    # The key crosses to the agent and nowhere else — never back to the browser.
+    assert (
+        key
+        not in client.get(
+            f"/api/v1/connectors/{body['connector_id']}", headers=headers
+        ).text
+    )
+
+    # The newlines survive storage. A key folded onto one line is not a key, and it
+    # fails much later as a health check nobody can read — so this reads the stored
+    # ciphertext back through the same cipher the agent channel decrypts it with.
+    from app.main import store as control_plane_store
+
+    row = MongoClient(os.environ["ZIDANE_MONGO_URI"])[
+        TEST_DATABASE
+    ].connectors.find_one({"_id": body["connector_id"]})
+    decrypted = control_plane_store.crypto.decrypt(
+        row["secret_values"]["GH_SSH_KEY"].encode()
+    ).decode()
+    assert decrypted == key
+    assert decrypted.count("\n") == 2
+
+
+def test_an_http_connector_works_with_a_token_and_without_one(client) -> None:
+    """A service that needs no auth still gets a health check that means something."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "openapi@example.test", "password": "open-api-pass-1"},
+        ).json()["access_token"]
+    }
+
+    def add(name: str, values: dict[str, str]) -> dict:
+        response = client.post(
+            "/api/v1/connectors/from-template",
+            headers=headers,
+            json={"template": "http-bearer", "name": name, "values": values},
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    # No token: the auth block is pruned, so the probe still runs and still proves the
+    # service answers. Leaving it in would have reported `unconfigured` forever.
+    open_service = add(
+        "metrics",
+        {"API_BASE_URL": "http://metrics.internal:9090", "API_VERIFY_PATH": "/-/ready"},
+    )
+    assert open_service["secret_values"] == []
+    probe = open_service["verify"]["http"]
+    assert "auth" not in probe
+    assert probe["url"] == "${API_BASE_URL}${API_VERIFY_PATH}"
+    # Only the credential goes; everything else about the probe is untouched.
+    assert probe["headers"] == {"Accept": "application/json"}
+    assert probe["expect_status"] == 200
+
+    # And plain http is allowed, because an internal service often has no TLS.
+    assert (
+        open_service["normal_values"]["API_BASE_URL"] == "http://metrics.internal:9090"
+    )
+
+    # With a token: the auth block stays and the check covers the credential too.
+    guarded = add(
+        "billing",
+        {
+            "API_BASE_URL": "https://api.example.com",
+            "API_VERIFY_PATH": "/v1/me",
+            "API_TOKEN": "sk-live-0123456789",
+        },
+    )
+    assert guarded["verify"]["http"]["auth"] == {
+        "type": "bearer",
+        "token": "${API_TOKEN}",
+    }
+    assert guarded["secret_values"] == [{"key": "API_TOKEN", "configured": True}]
+
+    # The base URL is still required — pruning is for credentials, not for the probe's
+    # own address, and a template cannot lose that this way.
+    refused = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={"template": "http-bearer", "name": "nowhere", "values": {}},
+    )
+    assert refused.status_code == 400
+    assert "API_BASE_URL" in refused.json()["detail"]["error"]["message"]

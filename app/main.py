@@ -4157,6 +4157,46 @@ async def get_connector_template(template: str, _: Principal = Depends(principal
 
 
 NAME_TOKEN = "{NAME}"
+INTERPOLATED = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def names_interpolated(value: Any) -> set[str]:
+    """Every `${NAME}` anywhere inside a probe fragment."""
+    return set(INTERPOLATED.findall(json.dumps(value)))
+
+
+def without_unset_auth(verify: Any, unset: set[str]) -> Any:
+    """Drop the parts of a probe that name a value nobody supplied.
+
+    A template may declare an optional credential — an internal service often needs
+    none — but a `${NAME}` in a probe has to resolve or the agent reports the whole
+    check `unconfigured`. So an authenticated probe for a service with no token would
+    report nothing at all, which is worse than not checking the token: it also stops
+    checking that the service answers.
+
+    Pruning happens once, here, where a template becomes a connector: what is stored is
+    an ordinary probe that matches the credentials the connector actually has. It is
+    deliberately narrow — the `auth` block and individual headers, the two places a
+    credential appears in an HTTP probe — so a template cannot lose its URL or its
+    expected status this way. Anything else naming an unset value is left alone and
+    reports `unconfigured`, which names the value that is missing.
+    """
+    if not unset or not isinstance(verify, dict):
+        return verify
+    probe = verify.get("http")
+    if not isinstance(probe, dict):
+        return verify
+    pruned = dict(probe)
+    if names_interpolated(pruned.get("auth")) & unset:
+        pruned.pop("auth", None)
+    headers = pruned.get("headers")
+    if isinstance(headers, dict):
+        pruned["headers"] = {
+            header: value
+            for header, value in headers.items()
+            if not names_interpolated(value) & unset
+        }
+    return {**verify, "http": pruned}
 
 
 def template_slug(name: str) -> str:
@@ -4340,6 +4380,16 @@ async def create_connector_from_template(
                 secrets[key] = supplied
         elif supplied:
             normal[key] = supplied
+    # Which declared values ended up with nothing behind them, so the probe can stop
+    # naming them. A required one cannot be here: it was refused above.
+    unset = (
+        {
+            substitute_name(str(declared.get("key", "")), slug)
+            for declared in template.get("inputs", [])
+        }
+        - set(normal)
+        - set(secrets)
+    )
     expires = dict(template.get("expires") or {})
     expires.pop("ask", None)
     expires.pop("help", None)
@@ -4358,7 +4408,9 @@ async def create_connector_from_template(
         "description": template.get("description", ""),
         "normal_values": normal,
         "secret_values": encrypted_values(secrets, None),
-        "verify": substitute_name(template.get("verify"), slug),
+        "verify": without_unset_auth(
+            substitute_name(template.get("verify"), slug), unset
+        ),
         "expires": expires or None,
         # Provenance for a nudge, never for an update.
         "source": {

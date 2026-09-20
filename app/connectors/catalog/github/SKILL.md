@@ -10,6 +10,19 @@ Work through the `gh` CLI, not the REST API directly. `gh` is authenticated from
 demand. Reach for `curl` only for an endpoint `gh` does not cover, and then use
 `gh api` first — it signs the request for you.
 
+Your environment holds:
+
+- `$GH_TOKEN` — the API token. Always set; it is what `gh` authenticates with
+- `$GH_HOST` — the GitHub host, `github.com` unless this is Enterprise Server
+- `$GH_SSH_KEY` — a private key for cloning over SSH, **if one was set**
+- `$GH_SSH_HOST` — where SSH answers, if that is not `$GH_HOST`
+- `$GH_SSH_PORT` — the SSH port, `22` unless set
+- `$GH_SSH_KNOWN_HOSTS` — the host's public key, if one was pinned
+
+The last four are optional and are often unset. **`$GH_SSH_KEY` is the one that
+decides how you clone** — see *Working in a checkout* below. Test with `[ -n "$VAR" ]`
+rather than assuming; an unset value is a normal state here, not a fault to report.
+
 ## Before you start
 
 Check that the token is working and see who you are acting as:
@@ -86,9 +99,101 @@ any further setup.
 
 ### SSH-style URLs
 
-`git@github.com:OWNER/REPO.git` is an **SSH** URL. It needs a private key, and this
-connector has a token — so it fails with `Permission denied (publickey)` no matter how
-valid the token is. You cannot fix that by retrying, and you must not ask for a key.
+`git@github.com:OWNER/REPO.git` is an **SSH** URL. Which of the two routes below you
+take depends on one thing, so check it first:
+
+```bash
+[ -n "$GH_SSH_KEY" ] && echo "key: clone over SSH" || echo "no key: rewrite to HTTPS"
+```
+
+**Do not set up both.** An `insteadOf` rewrite is applied before the SSH config is ever
+consulted, so a leftover rewrite silently sends every clone over HTTPS and the key is
+never used — which looks like the key being ignored. This prints any rewrite that is
+already in place:
+
+```bash
+git config --global --get-regexp 'url\..*insteadOf'
+```
+
+#### With a key: clone over SSH
+
+`$HOME` is shared and durable, so this is done once and is there for every later
+conversation. Check first, and skip it if the block is already present:
+
+```bash
+URL_HOST="${GH_HOST:-github.com}"           # what the clone URLs say
+SSH_HOST="${GH_SSH_HOST:-$URL_HOST}"        # where SSH actually answers
+
+grep -q "Host $URL_HOST\$" ~/.ssh/config 2>/dev/null || {
+  mkdir -p ~/.ssh && chmod 700 ~/.ssh
+
+  printf '%s\n' "$GH_SSH_KEY" > ~/.ssh/id_github
+  chmod 600 ~/.ssh/id_github
+
+  # Pinned host key if there is one; otherwise trust on first use below.
+  [ -n "$GH_SSH_KNOWN_HOSTS" ] && printf '%s\n' "$GH_SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
+  cat >> ~/.ssh/config <<EOF
+Host $URL_HOST
+  HostName $SSH_HOST
+  Port ${GH_SSH_PORT:-22}
+  User git
+  IdentityFile ~/.ssh/id_github
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+EOF
+  chmod 600 ~/.ssh/config
+}
+```
+
+`Host` is the name that appears in URLs and `HostName` is where ssh connects, which is
+what lets `git@github.com:…` reach `ssh.github.com:443` when a firewall blocks port 22.
+`IdentitiesOnly yes` matters too: without it ssh offers every key it can find, and a
+host that limits authentication attempts rejects you before reaching the right one —
+which reads as a bad key rather than as too many.
+
+Because the port lives in the config, **you do not need it in the URL and you do not
+need any rewriting.** The `git@` URLs pinned in a `.gitmodules` work as written too.
+
+```bash
+cd "$AI_AGENT_SESSION_WORKSPACE_DIR"
+git clone --depth 50 "git@$URL_HOST:OWNER/REPO.git"
+cd REPO
+git submodule update --init --recursive
+git fetch origin && git push origin HEAD:refs/heads/BRANCH
+```
+
+Check access without cloning anything:
+
+```bash
+git ls-remote "git@$URL_HOST:OWNER/REPO.git" | head -1
+```
+
+Confirm the key before blaming it — GitHub answers a successful check with a greeting
+and a non-zero exit, so read the message rather than the status:
+
+```bash
+ssh -T "git@$URL_HOST"   # "Hi USER! You've successfully authenticated…"
+```
+
+A one-off clone without writing any config — useful when you do not want to touch
+`$HOME`, and the only way to use a key that is set but whose host block you have not
+written:
+
+```bash
+printf '%s\n' "$GH_SSH_KEY" > "$TMPDIR/gh_key" && chmod 600 "$TMPDIR/gh_key"
+GIT_SSH_COMMAND="ssh -i $TMPDIR/gh_key -o IdentitiesOnly=yes -p ${GH_SSH_PORT:-22}" \
+  git clone "git@${GH_SSH_HOST:-$URL_HOST}:OWNER/REPO.git"
+```
+
+`Permission denied (publickey)` means the host does not accept this key for that
+repository. Say so, and say which repository. Do not generate a key and do not ask for
+one: the key is set on this connector by its owner.
+
+#### Without a key: rewrite to HTTPS
+
+With no key, an SSH URL fails with `Permission denied (publickey)` no matter how valid
+the token is. You cannot fix that by retrying, and you must not ask for a key.
 
 Teach git to fetch those URLs over HTTPS instead. `$HOME` is shared and durable, so this
 is done once and is there for every later conversation:
