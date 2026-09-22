@@ -301,3 +301,33 @@ def test_a_repository_name_is_checked_before_github_is_asked() -> None:
         asyncio.run(skill_repository.create_from_template("ghp", "not a repo name!"))
     assert caught.value.code == "repository.invalid_name"
     assert caught.value.status == 400
+
+
+def test_a_token_that_cannot_create_is_not_told_to_fix_contents() -> None:
+    """The refusal somebody actually hits, answered with the permission they need.
+
+    A fine-grained token set up the way the settings behind the dialog describe —
+    Contents: Read and write on one repository — is exactly the token that cannot
+    create one, and the generic 403 sent people to check the half that was correct.
+    Creating is Administration, and the part that catches people is the repository
+    access beside it: a repository that does not exist yet is not one of the selected
+    ones a token was limited to.
+    """
+    import httpx
+    import pytest
+
+    from app import skill_repository
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/generate"):
+            return httpx.Response(403, json={"message": "Resource not accessible"})
+        raise AssertionError("a token that cannot create cannot copy either")
+
+    with pytest.raises(skill_repository.RepositoryError) as caught:
+        _github_stub(handle)
+    assert caught.value.code == "repository.cannot_create"
+    assert "Administration: Read and write" in caught.value.message
+    assert "All repositories" in caught.value.message
+    assert "repo scope" in caught.value.message
+    # The advice that belongs to committing must not be what a creation failure says.
+    assert "needs Contents: Read and write;" not in caught.value.message

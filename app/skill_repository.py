@@ -329,6 +329,45 @@ async def _template_files(client: httpx.AsyncClient, url: str) -> dict[str, str]
     return files
 
 
+def _creation_refusal(response: httpx.Response, owner: str) -> RepositoryError:
+    """Why a token that can commit still cannot create.
+
+    `_fail_for` answers a 403 with advice about Contents, which is right for every other
+    call here and wrong for this one: creating a repository is an Administration
+    permission, and a token set up for committing is refused with a message that sends
+    somebody to check the half that was already correct.
+
+    The part that catches people is not the permission but the **repository access**
+    beside it: a fine-grained token limited to selected repositories holds
+    Administration over those repositories, and a repository that does not exist yet is
+    not one of them. It has to be All repositories of whoever will own the new one.
+    """
+    if response.status_code == 401:
+        return RepositoryError(
+            403,
+            "repository.unauthorized",
+            "the token was rejected while creating the repository — it is expired,"
+            " revoked, or not a token for this host",
+        )
+    if response.status_code == 403:
+        return RepositoryError(
+            403,
+            "repository.cannot_create",
+            "the token cannot create a repository, which needs more than committing to"
+            " one. A fine-grained token needs Administration: Read and write (plus"
+            " Contents: Read and write), and its repository access must be All"
+            " repositories — one limited to selected repositories cannot cover a"
+            " repository that does not exist yet. A classic token needs the repo scope."
+            + (
+                f" For {owner}, the token's resource owner must be that organization,"
+                " and the organization must allow fine-grained tokens."
+                if owner
+                else ""
+            ),
+        )
+    return _fail_for(response, "creating the repository")
+
+
 async def _generate_from_template(
     client: httpx.AsyncClient,
     template: dict[str, Any],
@@ -378,7 +417,7 @@ async def _generate_from_template(
             "repository.template_unusable",
             f"GitHub would not generate from the template ({response.status_code})",
         )
-    raise _fail_for(response, "creating the repository from the template")
+    raise _creation_refusal(response, str(payload.get("owner") or ""))
 
 
 async def _copy_template(
@@ -419,6 +458,12 @@ async def _copy_template(
                 "repository.name_taken",
                 f"{owner or 'this account'} already has a repository called"
                 f" {payload['name']}",
+            ) from None
+        if error.code in {"repository.forbidden", "repository.unauthorized"}:
+            # Same refusal, same advice: creating is Administration, not Contents.
+            raise _creation_refusal(
+                httpx.Response(403 if error.code == "repository.forbidden" else 401),
+                owner,
             ) from None
         raise
     full = str(created.get("full_name") or f"{owner}/{payload['name']}")
