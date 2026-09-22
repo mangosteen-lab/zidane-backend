@@ -228,20 +228,24 @@ def test_a_template_github_will_not_generate_from_is_copied_instead() -> None:
             )
         if path == "/user/repos":
             return httpx.Response(201, json={**GENERATED, "default_branch": "main"})
+        if path == "/repos/ada/zidane-resources/git/ref/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "first-commit"}})
         if path.endswith("/git/blobs"):
             return httpx.Response(201, json={"sha": "new-blob"})
         if path.endswith("/git/trees"):
             return httpx.Response(201, json={"sha": "tree-sha"})
         if path.endswith("/git/commits"):
             return httpx.Response(201, json={"sha": "commit-sha"})
-        if path.endswith("/git/refs"):
-            return httpx.Response(201, json={})
+        if path == "/repos/ada/zidane-resources/git/refs/heads/main":
+            return httpx.Response(200, json={})
         raise AssertionError(f"unexpected {request.method} {path}")
 
     created, seen, bodies = _github_stub(handle)
 
     assert created["url"] == "https://github.com/ada/zidane-resources"
-    assert bodies["/user/repos"]["auto_init"] is False
+    # With an initial commit, because the Git database answers a repository that has
+    # none with 409 "Git Repository is empty" — every write below would fail.
+    assert bodies["/user/repos"]["auto_init"] is True
     # Two files: the tree entry is not one of them.
     assert (
         sum(
@@ -251,11 +255,15 @@ def test_a_template_github_will_not_generate_from_is_copied_instead() -> None:
         )
         == 2
     )
-    # One commit, no parent. A starting point, not a fork.
-    assert bodies["/repos/ada/zidane-resources/git/commits"]["parents"] == []
-    # Named after the branch GitHub gave *this* repository, not the template's, or the
-    # default branch would point at something that is not there.
-    assert bodies["/repos/ada/zidane-resources/git/refs"]["ref"] == "refs/heads/main"
+    # On top of the repository's own first commit, so the branch fast-forwards and no
+    # force is needed. The history is GitHub's initial commit and this one — never the
+    # template's, which is the difference between a starting point and a fork.
+    assert bodies["/repos/ada/zidane-resources/git/commits"]["parents"] == [
+        "first-commit"
+    ]
+    assert bodies["/repos/ada/zidane-resources/git/refs/heads/main"]["force"] is False
+    # Built without a base tree, so the placeholder README does not survive.
+    assert "base_tree" not in bodies["/repos/ada/zidane-resources/git/trees"]
     written = bodies["/repos/ada/zidane-resources/git/blobs"]["content"]
     assert "\n" not in written
     assert base64.b64decode(written) == b"hello there"
@@ -338,14 +346,16 @@ def test_a_fine_grained_token_refused_by_generate_still_gets_its_repository() ->
             return httpx.Response(200, json={"content": "aGk="})
         if path == "/user/repos":
             return httpx.Response(201, json={**GENERATED, "default_branch": "main"})
+        if path == "/repos/ada/zidane-resources/git/ref/heads/main":
+            return httpx.Response(200, json={"object": {"sha": "first-commit"}})
         if path.endswith("/git/blobs"):
             return httpx.Response(201, json={"sha": "new-blob"})
         if path.endswith("/git/trees"):
             return httpx.Response(201, json={"sha": "tree-sha"})
         if path.endswith("/git/commits"):
             return httpx.Response(201, json={"sha": "commit-sha"})
-        if path.endswith("/git/refs"):
-            return httpx.Response(201, json={})
+        if path == "/repos/ada/zidane-resources/git/refs/heads/main":
+            return httpx.Response(200, json={})
         raise AssertionError(f"unexpected {request.method} {path}")
 
     created, seen, _ = _github_stub(handle)
@@ -400,3 +410,54 @@ def test_a_token_that_cannot_create_anything_says_what_is_missing() -> None:
     assert "repo scope" in caught.value.message
     # The advice that belongs to committing must not be what a creation failure says.
     assert "needs Contents: Read and write;" not in caught.value.message
+
+
+def test_the_first_commit_is_waited_for_rather_than_assumed() -> None:
+    """Creating a repository and being able to read its ref are not the same moment.
+
+    The create call can return before the ref is readable, and a miss there reads as a
+    404 on a repository that plainly exists — which is not something the person who
+    pressed the button can do anything about.
+    """
+    import httpx
+
+    attempts = {"ref": 0}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/generate"):
+            return httpx.Response(403, json={"message": "no"})
+        if path == "/repos/mangosteen-lab/zidane-resource":
+            return httpx.Response(200, json={"default_branch": "master"})
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/trees/"):
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "README.md", "sha": "b1", "size": 5}
+                    ],
+                },
+            )
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/blobs/"):
+            return httpx.Response(200, json={"content": "aGk="})
+        if path == "/user/repos":
+            return httpx.Response(201, json={**GENERATED, "default_branch": "main"})
+        if path == "/repos/ada/zidane-resources/git/ref/heads/main":
+            attempts["ref"] += 1
+            if attempts["ref"] == 1:
+                return httpx.Response(404, json={"message": "Not Found"})
+            return httpx.Response(200, json={"object": {"sha": "first-commit"}})
+        if path.endswith("/git/blobs"):
+            return httpx.Response(201, json={"sha": "new-blob"})
+        if path.endswith("/git/trees"):
+            return httpx.Response(201, json={"sha": "tree-sha"})
+        if path.endswith("/git/commits"):
+            return httpx.Response(201, json={"sha": "commit-sha"})
+        if path == "/repos/ada/zidane-resources/git/refs/heads/main":
+            return httpx.Response(200, json={})
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    created, _, _ = _github_stub(handle)
+    assert created["url"] == "https://github.com/ada/zidane-resources"
+    assert attempts["ref"] == 2, "the first miss is retried, not reported"

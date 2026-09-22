@@ -16,6 +16,7 @@ the repository, which is why these repos gitignore `.env`.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -429,6 +430,34 @@ async def _generate_from_template(
     raise _creation_refusal(response, str(payload.get("owner") or ""))
 
 
+async def _first_commit(
+    client: httpx.AsyncClient, full: str, token: str, branch: str
+) -> str:
+    """The sha of the commit `auto_init` just made, once GitHub will admit to it.
+
+    Creating the repository and its first commit is not quite atomic from the outside:
+    the create call can return before the ref is readable, and a miss here reads as a
+    404 on a repository that plainly exists. Worth a few tries rather than an error
+    somebody cannot act on — and worth bounding, because a repository that still has no
+    ref after two seconds has something else wrong with it.
+    """
+    for attempt in range(4):
+        try:
+            ref = await _github(
+                client,
+                "GET",
+                f"{GITHUB_API}/repos/{full}/git/ref/heads/{quote(branch, safe='')}",
+                token,
+                "reading the new repository's first commit",
+            )
+            return str(ref["object"]["sha"])
+        except RepositoryError:
+            if attempt == 3:
+                raise
+            await asyncio.sleep(0.5)
+    return ""
+
+
 async def _copy_template(
     client: httpx.AsyncClient,
     template_url: str,
@@ -455,9 +484,11 @@ async def _copy_template(
                 "name": payload["name"],
                 "private": payload["private"],
                 "description": payload["description"],
-                # No initial commit: the template's files are the first one, and an
-                # auto-generated README would have to be merged around.
-                "auto_init": False,
+                # With an initial commit, which is not a preference: the Git database
+                # refuses to answer at all for a repository that has none — every write
+                # below comes back 409 "Git Repository is empty". The placeholder README
+                # it creates is replaced wholesale by the template's own files.
+                "auto_init": True,
             },
         )
     except RepositoryError as error:
@@ -478,6 +509,7 @@ async def _copy_template(
     full = str(created.get("full_name") or f"{owner}/{payload['name']}")
     branch = str(created.get("default_branch") or "main")
     try:
+        base_sha = await _first_commit(client, full, token, branch)
         entries = []
         for path, content in sorted(files.items()):
             blob = await _github(
@@ -507,20 +539,23 @@ async def _copy_template(
             "creating the commit",
             json={
                 "message": TEMPLATE_COMMIT_MESSAGE,
+                # Built without a base tree, so what lands is the template's files and
+                # nothing else — the placeholder README does not survive its own commit.
                 "tree": tree["sha"],
-                # A starting point, not a fork: the template's history belongs to the
-                # template. The ref is named after the branch GitHub gave this
-                # repository, so it can never point at a branch that is not there.
-                "parents": [],
+                # On top of the repository's own first commit, which makes this a
+                # fast-forward and needs no force. A starting point, not a fork: the
+                # history here is GitHub's initial commit and this one, never the
+                # template's.
+                "parents": [base_sha],
             },
         )
         await _github(
             client,
-            "POST",
-            f"{GITHUB_API}/repos/{full}/git/refs",
+            "PATCH",
+            f"{GITHUB_API}/repos/{full}/git/refs/heads/{branch}",
             token,
-            f"creating {branch}",
-            json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
+            f"updating {branch}",
+            json={"sha": commit["sha"], "force": False},
         )
     except RepositoryError as error:
         # The repository exists by now. Saying so is the difference between somebody
