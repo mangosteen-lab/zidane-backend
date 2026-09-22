@@ -3834,3 +3834,241 @@ def test_a_skill_may_follow_its_category_but_its_own_setting_wins(client) -> Non
     finally:
         worker_ws.__exit__(None, None, None)
         stranger_ws.__exit__(None, None, None)
+
+
+def test_an_agents_edit_of_an_imported_skill_is_taken_back_by_the_sync(client) -> None:
+    """A sync hands skills down and takes edits back up, deciding by version.
+
+    The account used to win every time, so an edit made on an agent lived until the next
+    refresh overwrote it. The agent now answers a refresh with what it has changed, and
+    the server applies each one only while the row is still at the version the agent
+    started from — a compare-and-set, so a console edit in between is not lost either.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "twoway@example.test", "password": "twoway-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "two-way"}
+    ).json()["api_key"]
+    skill = client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={"name": "Incident response", "content": "# Incident response\n"},
+    ).json()
+    skill_id = skill["skill_id"]
+    assert skill["version"] == 1
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-two-way",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {
+                    "agent_storage": {"version": 8, "resources": ["skills"]}
+                },
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        edited = f"---\nid: {skill_id}\n---\n\n# Incident response\n\nPage on-call.\n"
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            syncing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            handed_down = agent_receive(ws)
+            assert handed_down["operation"] == "account.refresh"
+            # The version travels with the skill: it is what the agent hands back.
+            assert handed_down["skills"][0]["version"] == 1
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": handed_down["request_id"],
+                    "ok": True,
+                    "result": {
+                        "skills": {
+                            "unchanged": 0,
+                            "pushed": 1,
+                            "push": [
+                                {
+                                    "source_id": skill_id,
+                                    "content": edited,
+                                    "base_version": 1,
+                                }
+                            ],
+                        }
+                    },
+                }
+            )
+            # Adopting the edit moved the row, so one further refresh settles it. The
+            # agent's own text comes back under the new version, which is what stops it
+            # calling its own edit a local change forever.
+            settling = agent_receive(ws)
+            assert settling["operation"] == "account.refresh"
+            assert settling["skills"][0]["version"] == 2
+            assert settling["skills"][0]["content"] == edited
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": settling["request_id"],
+                    "ok": True,
+                    "result": {"skills": {"unchanged": 1, "pushed": 0, "push": []}},
+                }
+            )
+            result = syncing.result(timeout=4)
+
+        assert result.status_code == 200
+        assert result.json()["adopted"] == [
+            {"source_id": skill_id, "outcome": "updated", "version": 2}
+        ]
+        stored = client.get(f"/api/v1/skills/{skill_id}", headers=headers).json()
+        assert stored["content"] == edited
+        assert stored["version"] == 2
+
+        # An edit offered against a version the row has left is refused, and the row
+        # keeps what the console wrote. The agent hears the newer version in the same
+        # round and marks its copy a conflict rather than either side winning silently.
+        client.put(
+            f"/api/v1/skills/{skill_id}",
+            headers=headers,
+            json={"name": "Incident response", "content": "# Rewritten here\n"},
+        )
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            stale_sync = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            command = agent_receive(ws)
+            assert command["skills"][0]["version"] == 3
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": command["request_id"],
+                    "ok": True,
+                    "result": {
+                        "skills": {
+                            "conflicts": 1,
+                            "push": [
+                                {
+                                    "source_id": skill_id,
+                                    "content": "# From a stale copy\n",
+                                    "base_version": 2,
+                                }
+                            ],
+                        }
+                    },
+                }
+            )
+            stale = stale_sync.result(timeout=4)
+
+        # Refused, so no second round was needed and nothing was written.
+        assert stale.json()["adopted"] == [
+            {"source_id": skill_id, "outcome": "stale", "version": 3}
+        ]
+        kept = client.get(f"/api/v1/skills/{skill_id}", headers=headers).json()
+        assert kept["content"].endswith("# Rewritten here\n")
+        assert "From a stale copy" not in kept["content"]
+        assert kept["version"] == 3
+
+
+def test_an_agent_cannot_push_an_edit_to_a_skill_it_may_not_see(client) -> None:
+    """Visibility governs the way up as well as the way down.
+
+    The same rule that takes a withdrawn skill off an agent's disk decides what it may
+    write back: a row it can no longer see is not one it can still edit, and a row
+    belonging to somebody else does not exist as far as it is concerned.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "pushscope@example.test", "password": "pushscope-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "scoped"}
+    ).json()["api_key"]
+    hidden = client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={
+            "name": "Hidden runbook",
+            "content": "# Hidden\n",
+            "visibility": "none",
+        },
+    ).json()
+    shared = client.post(
+        "/api/v1/skills",
+        headers=headers,
+        json={"name": "Shared runbook", "content": "# Shared\n"},
+    ).json()
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-scoped",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {
+                    "agent_storage": {"version": 8, "resources": ["skills"]}
+                },
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            syncing = executor.submit(
+                client.post,
+                f"/api/v1/agents/{agent_id}/account-sync",
+                headers=headers,
+            )
+            command = agent_receive(ws)
+            assert [item["source_id"] for item in command["skills"]] == [
+                shared["skill_id"]
+            ]
+            ws.send_json(
+                {
+                    "type": "AGENT_DATA_RESULT",
+                    "request_id": command["request_id"],
+                    "ok": True,
+                    "result": {
+                        "skills": {
+                            "push": [
+                                {
+                                    "source_id": hidden["skill_id"],
+                                    "content": "# Taken over\n",
+                                    "base_version": 1,
+                                },
+                                {
+                                    "source_id": "no-such-skill",
+                                    "content": "# Invented\n",
+                                    "base_version": 1,
+                                },
+                            ]
+                        }
+                    },
+                }
+            )
+            result = syncing.result(timeout=4)
+
+    assert result.json()["adopted"] == [
+        {"source_id": hidden["skill_id"], "outcome": "unknown"},
+        {"source_id": "no-such-skill", "outcome": "unknown"},
+    ]
+    untouched = client.get(
+        f"/api/v1/skills/{hidden['skill_id']}", headers=headers
+    ).json()
+    # Stamped with its own id on creation, but otherwise exactly as it was written.
+    assert untouched["content"].endswith("# Hidden\n")
+    assert "Taken over" not in untouched["content"]
+    assert untouched["version"] == 1

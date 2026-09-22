@@ -19,6 +19,7 @@ import secrets
 import socket
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -797,12 +798,24 @@ async def claimed_skill_id(content: str) -> str:
     return ident()
 
 
+def skill_version(row: dict[str, Any] | None) -> int:
+    """A skill row's version, which counts content changes and nothing else.
+
+    It is what makes two-way sync safe: an agent that edits its copy names the version
+    it started from, and the write applies only if the row is still there. Rows written
+    before any of this carry no version and read as the first one, so the first edit
+    either way moves them to 2 and the comparison starts working.
+    """
+    return max(1, safe_nonnegative_int((row or {}).get("version")))
+
+
 def account_skill_payload(
     row: dict[str, Any], *, include_content: bool = False
 ) -> dict[str, Any]:
     payload = {
         "skill_id": row["id"],
         "name": row["name"],
+        "version": skill_version(row),
         "category": skill_repository.skill_category(row.get("content", "")),
         "size_bytes": len(row["content"].encode()),
         "visibility": row.get("visibility", "all"),
@@ -3324,9 +3337,11 @@ async def publish_agent_skill(
         exclude_id=existing["id"] if existing else None,
     )
     row_id = existing["id"] if existing else await claimed_skill_id(content)
+    version = skill_version(existing) + 1 if existing else 1
     fields = {
         "name": name,
         "content": skill_repository.with_skill_identity(content, row_id),
+        "version": version,
         "updated": now(),
     }
     if existing:
@@ -3349,7 +3364,15 @@ async def publish_agent_skill(
     linked = True
     try:
         await agent_storage_request(
-            agent_id, p, "skill.adopt", skill_id=skill_id, source_id=row_id
+            agent_id,
+            p,
+            "skill.adopt",
+            skill_id=skill_id,
+            source_id=row_id,
+            # What was just published is what the account holds, so the copy is recorded
+            # as agreeing with it. An agent too old to read this ignores it and syncs the
+            # way it always did.
+            version=version,
         )
     except HTTPException:
         linked = row_id == skill_repository.skill_identity(content)
@@ -4143,6 +4166,7 @@ async def create_account_skill(body: SkillWrite, p: Principal = Depends(principa
         "name": body.name,
         "content": skill_repository.with_skill_identity(body.content, skill_id),
         **account_scope_fields(body),
+        "version": 1,
         "created": timestamp,
         "updated": timestamp,
     }
@@ -4169,6 +4193,7 @@ async def update_account_skill(
         # so editing a skill can neither drop its identity nor rebind it to another one.
         "content": skill_repository.with_skill_identity(body.content, skill_id),
         **account_scope_fields(body),
+        "version": skill_version(row) + 1,
         "updated": now(),
     }
     await store.update("skills", skill_id, fields)
@@ -4797,6 +4822,10 @@ async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[d
                 {
                     "source_id": row["id"],
                     "name": row["name"],
+                    # The agent keeps this beside its copy and hands it back when it has
+                    # an edit of its own, which is what turns the answer to a sync into
+                    # a compare-and-set rather than a race.
+                    "version": skill_version(row),
                     "content": skill_repository.with_skill_identity(
                         row["content"], row["id"]
                     ),
@@ -4840,6 +4869,118 @@ async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[d
 _syncs: set[asyncio.Task[Any]] = set()
 
 
+SKILL_PUSH_LIMIT = 200
+
+
+class SyncTooLarge(Exception):
+    """The resources shared with an agent do not fit in one frame."""
+
+
+async def adopt_pushed_skills(
+    user_id: str, agent_id: str, result: Any
+) -> list[dict[str, Any]]:
+    """Take back the edits an agent made to skills it imported.
+
+    A sync used to be one-way, so an edit made on an agent — by a person in its console,
+    or by the agent itself through `draft_skill` — lived until the next refresh rewrote
+    it. The agent now answers a refresh with the copies it has changed, and this is
+    where they land.
+
+    It is a compare-and-set, not a favour: the agent names the version its copy came
+    down at, and the write applies only while the row is still there. Anything else is
+    refused, and the agent marks its copy `conflict` when the newer row reaches it —
+    neither side is thrown away by a machine.
+
+    **Content only.** A row's name is account state: unique across the account, and what
+    `$name` resolves to for every agent that has it. Letting one agent rename it, or
+    collide it with another, is not what "my edit should not be lost" asks for.
+    """
+    skills = result.get("skills") if isinstance(result, dict) else None
+    pushes = skills.get("push") if isinstance(skills, dict) else None
+    if not isinstance(pushes, list) or not pushes:
+        return []
+    categories = await category_visibility(user_id)
+    outcomes: list[dict[str, Any]] = []
+    for raw in pushes[:SKILL_PUSH_LIMIT]:
+        if not isinstance(raw, dict):
+            continue
+        source_id = str(raw.get("source_id") or "")
+        content = raw.get("content")
+        base = safe_nonnegative_int(raw.get("base_version"))
+        if (
+            not source_id
+            or not isinstance(content, str)
+            or not content
+            or len(content.encode()) > 1_000_000
+        ):
+            continue
+        row = await store.find_one("skills", {"id": source_id, "user_id": user_id})
+        # A row the agent may no longer see is not one it may still write to: the same
+        # visibility that takes the copy off its disk governs what it can push back.
+        if not row or not visible_to_agent(row, agent_id, categories):
+            outcomes.append({"source_id": source_id, "outcome": "unknown"})
+            continue
+        current = skill_version(row)
+        if current != base:
+            outcomes.append(
+                {"source_id": source_id, "outcome": "stale", "version": current}
+            )
+            continue
+        stamped = skill_repository.with_skill_identity(content, source_id)
+        if stamped == row.get("content"):
+            continue
+        version = current + 1
+        await store.update(
+            "skills",
+            source_id,
+            {"content": stamped, "version": version, "updated": now()},
+        )
+        log.info(
+            "agent %s published its edit of skill %s as version %s",
+            agent_id,
+            source_id,
+            version,
+        )
+        outcomes.append(
+            {"source_id": source_id, "outcome": "updated", "version": version}
+        )
+    return outcomes
+
+
+async def account_sync_rounds(
+    user_id: str,
+    agent_id: str,
+    deliver: Callable[[dict[str, list[dict]]], Awaitable[Any]],
+) -> Any:
+    """One sync: hand over what the account shares, then take back what the agent changed.
+
+    A second round runs only when the first came back with edits that applied. Adopting
+    them moves the rows, and until the agent sees the new versions it is still holding
+    what looks to it like an unpublished local change — one more refresh settles that,
+    and because the agent's own text is then what comes down, there is nothing left to
+    push and the exchange ends. The bound is structural, not a retry count: `deliver` is
+    called twice at most.
+    """
+    result: Any = {}
+    adopted: list[dict[str, Any]] = []
+    for final_round in (False, True):
+        payload = await account_resources_for(user_id, agent_id)
+        if len(json.dumps(payload).encode()) > 1_500_000:
+            raise SyncTooLarge
+        try:
+            result = await deliver(payload)
+        finally:
+            forget_secret_entries(payload)
+        if final_round:
+            break
+        adopted = await adopt_pushed_skills(user_id, agent_id, result)
+        if not any(item["outcome"] == "updated" for item in adopted):
+            break
+    if adopted and isinstance(result, dict):
+        result = {**result, "adopted": adopted}
+    return result
+
+
 def push_account_resources(agent_id: str) -> None:
     """Send this agent what the account shares with it, without blocking the caller."""
 
@@ -4847,18 +4988,23 @@ def push_account_resources(agent_id: str) -> None:
         agent = await store.find_one("agents", {"id": agent_id})
         if not agent:
             return
-        payload = await account_resources_for(agent["user_id"], agent_id)
-        if len(json.dumps(payload).encode()) > 1_500_000:
-            log.warning("account resources too large to sync to agent %s", agent_id)
-            return
-        try:
-            await plane.request(
+
+        async def deliver(payload: dict[str, list[dict]]) -> Any:
+            # Unwrapped here so both callers hand `account_sync_rounds` the same thing:
+            # the REST relay returns the agent's result, this one returns the frame.
+            response = await plane.request(
                 agent_id, "AGENT_DATA", operation="account.refresh", **payload
             )
+            if not isinstance(response, dict) or not response.get("ok"):
+                return {}
+            return response.get("result")
+
+        try:
+            await account_sync_rounds(agent["user_id"], agent_id, deliver)
+        except SyncTooLarge:
+            log.warning("account resources too large to sync to agent %s", agent_id)
         except Exception as error:  # noqa: BLE001
             log.warning("account sync to %s failed: %s", agent_id, error)
-        finally:
-            forget_secret_entries(payload)
 
     task = asyncio.create_task(run())
     _syncs.add(task)
@@ -4880,17 +5026,20 @@ async def resync_account_resources(agent_id: str, p: Principal = Depends(princip
     agent has never imported are left alone; importing stays an explicit choice.
     """
     await owned_agent(agent_id, p)
-    payload = await account_resources_for(p.user_id, agent_id)
-    if len(json.dumps(payload).encode()) > 1_500_000:
+    try:
+        return await account_sync_rounds(
+            p.user_id,
+            agent_id,
+            lambda payload: agent_storage_request(
+                agent_id, p, "account.refresh", **payload
+            ),
+        )
+    except SyncTooLarge:
         fail(
             413,
             "agent.import_too_large",
             "the account resources shared with this agent are too large to sync",
         )
-    try:
-        return await agent_storage_request(agent_id, p, "account.refresh", **payload)
-    finally:
-        forget_secret_entries(payload)
 
 
 async def visible_rooms(user_id: str) -> list[dict[str, Any]]:
@@ -5899,6 +6048,7 @@ async def import_account_from_repository(
             "content": skill_repository.with_skill_identity(
                 record["content"], skill_id
             ),
+            "version": skill_version(existing) + 1 if existing else 1,
             "updated": now(),
         }
         if existing:
@@ -6402,8 +6552,8 @@ async def agent_socket(ws: WebSocket):
                                 "thread_id": thread["id"] if thread else None,
                                 "author_type": "agent",
                                 "author_id": agent_id,
-                                "text": final,
                                 "created": timestamp,
+                                **recorded,
                             },
                         )
                         if thread:
