@@ -758,6 +758,17 @@ class SkillRepositoryWrite(BaseModel):
     default_branch: str | None = Field(default=None, max_length=200)
 
 
+class SkillRepositoryFromTemplate(BaseModel):
+    """Create the account's resource repository from the public template."""
+
+    name: str = Field(min_length=1, max_length=100)
+    token: str = Field(min_length=1, max_length=2_000)
+    # Blank creates it under the token's own account; otherwise an organization it may
+    # create repositories in.
+    owner: str = Field(default="", max_length=100)
+    private: bool = True
+
+
 class SkillPushRequest(BaseModel):
     branch: str = Field(min_length=1, max_length=200)
     base: str | None = Field(default=None, max_length=200)
@@ -6020,6 +6031,49 @@ async def write_skill_repository(
     row_id = existing["id"] if existing else ident()
     await store.update("skill_repositories", row_id, fields, upsert=True)
     return repository_payload({**fields, "id": row_id})
+
+
+@app.post("/api/v1/skill-repository/from-template", status_code=201)
+async def create_skill_repository_from_template(
+    body: SkillRepositoryFromTemplate, p: Principal = Depends(principal)
+):
+    """Make a private repository from the resource template, and connect to it.
+
+    The first five minutes are the hard part of Git integration: somebody has to know
+    that the branch wants `skills/`, `config-maps/` and `knowledge/` laid out a
+    particular way, and the way to find that out was to export into an empty repository
+    and read what came back. The template is that knowledge as files, and this copies it
+    into a repository of their own.
+
+    Connecting is part of the same action rather than a second step. A repository made
+    for this account and then not wired to it is a strictly worse position than before
+    the button existed: it looks done and syncs nothing.
+    """
+    try:
+        created = await skill_repository.create_from_template(
+            body.token,
+            body.name.strip(),
+            owner=body.owner.strip(),
+            private=body.private,
+        )
+    except skill_repository.RepositoryError as error:
+        repository_failure(error)
+    existing = await store.find_one("skill_repositories", {"user_id": p.user_id})
+    fields = {
+        "user_id": p.user_id,
+        "url": created["url"],
+        "provider": created["provider"],
+        "visibility": "private" if created["private"] else "public",
+        "default_branch": created["default_branch"],
+        "token": store.crypto.encrypt(body.token.encode()).decode(),
+        "updated": now(),
+    }
+    row_id = existing["id"] if existing else ident()
+    await store.update("skill_repositories", row_id, fields, upsert=True)
+    return {
+        **repository_payload({**fields, "id": row_id}),
+        "full_name": created["full_name"],
+    }
 
 
 @app.delete("/api/v1/skill-repository")

@@ -239,6 +239,306 @@ def _fail_for(response: httpx.Response, action: str) -> RepositoryError:
     )
 
 
+# Where a new resource repository starts from, and where it is created.
+#
+# The template is read unauthenticated — it is public, and nothing here should need a
+# credential to look at it — while the copy is created on GitHub.com with the user's own
+# token. Overridable so a deployment can point at its own starting point, which has to
+# be a public GitHub repository.
+DEFAULT_TEMPLATE_URL = "https://github.com/mangosteen-lab/zidane-resource"
+GITHUB_API = "https://api.github.com"
+# GitHub's own rule for a repository name, which is worth enforcing here: the error it
+# returns for a bad one is a 422 with a validation array that reads like an API dump.
+SAFE_REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+TEMPLATE_COMMIT_MESSAGE = "Start from the Zidane resource template"
+
+
+async def _github(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    token: str,
+    action: str,
+    **kwargs: Any,
+) -> Any:
+    """One GitHub call that is not scoped to a configured repository."""
+    headers = {"Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        response = await client.request(method, url, headers=headers, **kwargs)
+    except httpx.HTTPError as error:
+        raise RepositoryError(
+            502,
+            "repository.unreachable",
+            f"could not reach GitHub: {type(error).__name__}",
+        ) from None
+    if response.status_code >= 400:
+        raise _fail_for(response, action)
+    return response.json()
+
+
+async def _template_files(client: httpx.AsyncClient, url: str) -> dict[str, str]:
+    """Every file on the template's default branch, base64, keyed by path.
+
+    Read as blobs rather than through the contents API so a binary file — an image in a
+    knowledge article — survives the copy unchanged, and so one request per file is the
+    worst case rather than one per directory.
+    """
+    remote = parse_remote(url, "github")
+    base = f"{remote['api']}/repos/{remote['project']}"
+    meta = await _github(client, "GET", base, "", "reading the template")
+    branch = str(meta.get("default_branch") or "main")
+    tree = await _github(
+        client,
+        "GET",
+        f"{base}/git/trees/{quote(branch, safe='')}?recursive=1",
+        "",
+        "reading the template's files",
+    )
+    if tree.get("truncated"):
+        raise RepositoryError(
+            502, "repository.template_too_large", "the template has too many files"
+        )
+    blobs = [item for item in tree.get("tree", []) if item.get("type") == "blob"]
+    if not blobs:
+        raise RepositoryError(
+            502, "repository.template_empty", "the template repository has no files"
+        )
+    if len(blobs) > MAX_FILES:
+        raise RepositoryError(
+            502, "repository.template_too_large", "the template has too many files"
+        )
+    files: dict[str, str] = {}
+    for item in blobs:
+        if int(item.get("size") or 0) > MAX_FILE_BYTES:
+            raise RepositoryError(
+                502,
+                "repository.template_too_large",
+                f"{item['path']} in the template is larger than {MAX_FILE_BYTES} bytes",
+            )
+        blob = await _github(
+            client,
+            "GET",
+            f"{base}/git/blobs/{item['sha']}",
+            "",
+            f"reading {item['path']} from the template",
+        )
+        # GitHub wraps the base64 it returns; it will not accept it back that way.
+        files[item["path"]] = "".join(str(blob.get("content", "")).split())
+    return files
+
+
+async def _generate_from_template(
+    client: httpx.AsyncClient,
+    template: dict[str, Any],
+    token: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Ask GitHub to make the repository from the template, contents and all.
+
+    One call, and no moment where the repository exists but is empty — which is the
+    whole reason to prefer it over copying the files ourselves. It works only while the
+    template is flagged as one in its own settings, so the failure that means *that* is
+    told apart from the failure that means the name is taken: the first is worth
+    retrying another way, the second is worth telling the person who typed the name.
+    """
+    url = f"{template['api']}/repos/{template['project']}/generate"
+    try:
+        response = await client.post(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+            },
+            json=payload,
+        )
+    except httpx.HTTPError as error:
+        raise RepositoryError(
+            502,
+            "repository.unreachable",
+            f"could not reach GitHub: {type(error).__name__}",
+        ) from None
+    if response.status_code < 400:
+        return response.json()
+    detail = response.text.lower()
+    if response.status_code == 422 and "already exists" in detail:
+        raise RepositoryError(
+            409,
+            "repository.name_taken",
+            f"{payload.get('owner') or 'this account'} already has a repository called"
+            f" {payload['name']}",
+        )
+    if response.status_code in {404, 422}:
+        # Either the template lost its flag or GitHub will not say why. Both are
+        # answerable by copying the files instead, which needs nothing of the template
+        # but that it is public.
+        raise RepositoryError(
+            502,
+            "repository.template_unusable",
+            f"GitHub would not generate from the template ({response.status_code})",
+        )
+    raise _fail_for(response, "creating the repository from the template")
+
+
+async def _copy_template(
+    client: httpx.AsyncClient,
+    template_url: str,
+    token: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Create an empty repository and commit the template's files into it.
+
+    The fallback for a template that is not flagged as one. It depends on nothing but
+    the files being public, at the cost of a window where the repository exists and is
+    empty — which is why it is the second choice rather than the first.
+    """
+    files = await _template_files(client, template_url)
+    owner = str(payload.get("owner") or "")
+    target = f"{GITHUB_API}/orgs/{owner}/repos" if owner else f"{GITHUB_API}/user/repos"
+    try:
+        created = await _github(
+            client,
+            "POST",
+            target,
+            token,
+            "creating the repository",
+            json={
+                "name": payload["name"],
+                "private": payload["private"],
+                "description": payload["description"],
+                # No initial commit: the template's files are the first one, and an
+                # auto-generated README would have to be merged around.
+                "auto_init": False,
+            },
+        )
+    except RepositoryError as error:
+        if error.status == 502 and "422" in error.message:
+            raise RepositoryError(
+                409,
+                "repository.name_taken",
+                f"{owner or 'this account'} already has a repository called"
+                f" {payload['name']}",
+            ) from None
+        raise
+    full = str(created.get("full_name") or f"{owner}/{payload['name']}")
+    branch = str(created.get("default_branch") or "main")
+    try:
+        entries = []
+        for path, content in sorted(files.items()):
+            blob = await _github(
+                client,
+                "POST",
+                f"{GITHUB_API}/repos/{full}/git/blobs",
+                token,
+                f"writing {path}",
+                json={"content": content, "encoding": "base64"},
+            )
+            entries.append(
+                {"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]}
+            )
+        tree = await _github(
+            client,
+            "POST",
+            f"{GITHUB_API}/repos/{full}/git/trees",
+            token,
+            "writing the tree",
+            json={"tree": entries},
+        )
+        commit = await _github(
+            client,
+            "POST",
+            f"{GITHUB_API}/repos/{full}/git/commits",
+            token,
+            "creating the commit",
+            json={
+                "message": TEMPLATE_COMMIT_MESSAGE,
+                "tree": tree["sha"],
+                # A starting point, not a fork: the template's history belongs to the
+                # template. The ref is named after the branch GitHub gave this
+                # repository, so it can never point at a branch that is not there.
+                "parents": [],
+            },
+        )
+        await _github(
+            client,
+            "POST",
+            f"{GITHUB_API}/repos/{full}/git/refs",
+            token,
+            f"creating {branch}",
+            json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
+        )
+    except RepositoryError as error:
+        # The repository exists by now. Saying so is the difference between somebody
+        # retrying with the same name and getting a name-taken error they cannot
+        # explain, and them knowing to delete it or pick another.
+        raise RepositoryError(
+            error.status,
+            error.code,
+            f"{created.get('html_url') or payload['name']} was created, but the template"
+            f" could not be copied into it: {error.message}",
+        ) from None
+    return created
+
+
+async def create_from_template(
+    token: str,
+    name: str,
+    *,
+    owner: str = "",
+    private: bool = True,
+    template_url: str = DEFAULT_TEMPLATE_URL,
+    description: str = "",
+) -> dict[str, Any]:
+    """Create a repository for this account's resources, filled from the template.
+
+    GitHub generates it from the template in one call, which is the path that leaves no
+    moment where the repository exists and is empty. That needs the template flagged as
+    one in its own settings — a flag on a repository this account does not own, which
+    can be turned off by somebody who has never heard of this feature. So a template
+    GitHub will not generate from falls back to copying its files, and the person
+    creating their first repository never finds out either way.
+
+    Whichever path runs, the result is the template's contents with none of its history:
+    a starting point rather than a fork.
+    """
+    if not SAFE_REPOSITORY_NAME.match(name or ""):
+        raise RepositoryError(
+            400,
+            "repository.invalid_name",
+            "a repository name may use letters, digits, dot, dash and underscore",
+        )
+    payload = {
+        "name": name,
+        "private": private,
+        "description": description or "Zidane account resources",
+    }
+    if owner:
+        payload["owner"] = owner
+    template = parse_remote(template_url, "github")
+    async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
+        try:
+            created = await _generate_from_template(
+                client,
+                template,
+                token,
+                # Only the default branch: the rest of a template's branches are its
+                # own business, not a starting point.
+                {**payload, "include_all_branches": False},
+            )
+        except RepositoryError as error:
+            if error.code != "repository.template_unusable":
+                raise
+            created = await _copy_template(client, template_url, token, payload)
+    return {
+        "url": str(created.get("html_url") or ""),
+        "full_name": str(created.get("full_name") or ""),
+        "provider": "github",
+        "default_branch": str(created.get("default_branch") or "main"),
+        "private": bool(created.get("private", private)),
+    }
+
+
 class SkillRepository:
     """One configured remote, talked to over its REST API."""
 

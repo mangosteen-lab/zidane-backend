@@ -112,3 +112,192 @@ def test_an_agent_is_called_out_of_date_only_when_it_can_be_proved() -> None:
     # every agent out of date.
     assert not agent_update_available("1.5.0", "")
     assert not agent_update_available("1.5.0", "nightly")
+
+
+def _github_stub(handler):
+    """Run one call against a stubbed GitHub, with every request recorded."""
+    import asyncio
+    import json as _json
+
+    import httpx
+
+    from app import skill_repository
+
+    seen: list[tuple[str, str]] = []
+    bodies: dict[str, dict] = {}
+
+    def route(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.content:
+            bodies[request.url.path] = _json.loads(request.content)
+        return handler(request)
+
+    transport = httpx.MockTransport(route)
+    original = httpx.AsyncClient
+
+    class Patched(original):
+        def __init__(self, *args, **kwargs):
+            kwargs["transport"] = transport
+            super().__init__(*args, **kwargs)
+
+    httpx.AsyncClient = Patched
+    try:
+        created = asyncio.run(
+            skill_repository.create_from_template("ghp_token", "zidane-resources")
+        )
+    finally:
+        httpx.AsyncClient = original
+    return created, seen, bodies
+
+
+GENERATED = {
+    "full_name": "ada/zidane-resources",
+    "html_url": "https://github.com/ada/zidane-resources",
+    "default_branch": "master",
+    "private": True,
+}
+
+
+def test_the_template_is_generated_from_in_one_call() -> None:
+    """The path that leaves no moment where the repository exists and is empty.
+
+    GitHub copies the template's files itself, so nothing here reads a tree, writes a
+    blob, or commits — and there is no window in which somebody's new repository is
+    sitting there with nothing in it.
+    """
+    import httpx
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/generate"):
+            return httpx.Response(201, json=GENERATED)
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    created, seen, bodies = _github_stub(handle)
+
+    assert created["url"] == "https://github.com/ada/zidane-resources"
+    assert created["default_branch"] == "master"
+    assert created["private"] is True
+    assert seen == [("POST", "/repos/mangosteen-lab/zidane-resource/generate")]
+    body = bodies["/repos/mangosteen-lab/zidane-resource/generate"]
+    assert body["private"] is True
+    # The rest of a template's branches are its own business, not a starting point.
+    assert body["include_all_branches"] is False
+
+
+def test_a_template_github_will_not_generate_from_is_copied_instead() -> None:
+    """The flag lives on a repository this account does not own.
+
+    Somebody who has never heard of this feature can turn it off, and the failure would
+    land in the middle of a first five minutes. Copying the blobs needs nothing of the
+    template but that it is public, so that is what happens instead — and the person
+    creating their first repository never finds out either way.
+    """
+    import base64
+
+    import httpx
+
+    wrapped = base64.b64encode(b"hello there").decode()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/generate"):
+            return httpx.Response(422, json={"message": "is not a template repository"})
+        if path == "/repos/mangosteen-lab/zidane-resource":
+            return httpx.Response(200, json={"default_branch": "master"})
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/trees/"):
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"type": "tree", "path": "skills", "sha": "t1"},
+                        {
+                            "type": "blob",
+                            "path": "skills/example.md",
+                            "sha": "b1",
+                            "size": 12,
+                        },
+                        {"type": "blob", "path": "README.md", "sha": "b2", "size": 5},
+                    ],
+                },
+            )
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/blobs/"):
+            # GitHub wraps the base64 it hands back; it will not take it back wrapped.
+            return httpx.Response(
+                200, json={"content": wrapped[:4] + "\n" + wrapped[4:]}
+            )
+        if path == "/user/repos":
+            return httpx.Response(201, json={**GENERATED, "default_branch": "main"})
+        if path.endswith("/git/blobs"):
+            return httpx.Response(201, json={"sha": "new-blob"})
+        if path.endswith("/git/trees"):
+            return httpx.Response(201, json={"sha": "tree-sha"})
+        if path.endswith("/git/commits"):
+            return httpx.Response(201, json={"sha": "commit-sha"})
+        if path.endswith("/git/refs"):
+            return httpx.Response(201, json={})
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    created, seen, bodies = _github_stub(handle)
+
+    assert created["url"] == "https://github.com/ada/zidane-resources"
+    assert bodies["/user/repos"]["auto_init"] is False
+    # Two files: the tree entry is not one of them.
+    assert (
+        sum(
+            1
+            for method, path in seen
+            if path == "/repos/ada/zidane-resources/git/blobs"
+        )
+        == 2
+    )
+    # One commit, no parent. A starting point, not a fork.
+    assert bodies["/repos/ada/zidane-resources/git/commits"]["parents"] == []
+    # Named after the branch GitHub gave *this* repository, not the template's, or the
+    # default branch would point at something that is not there.
+    assert bodies["/repos/ada/zidane-resources/git/refs"]["ref"] == "refs/heads/main"
+    written = bodies["/repos/ada/zidane-resources/git/blobs"]["content"]
+    assert "\n" not in written
+    assert base64.b64decode(written) == b"hello there"
+
+
+def test_a_name_already_taken_is_reported_rather_than_retried_another_way() -> None:
+    """Both failures are a 422; only one of them is worth a second attempt.
+
+    Falling back to copying here would create nothing, fail again on the same name, and
+    report it from further away — when the answer is a field the person is looking at.
+    """
+    import httpx
+    import pytest
+
+    from app import skill_repository
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/generate"):
+            return httpx.Response(
+                422,
+                json={
+                    "message": "Repository creation failed.",
+                    "errors": [{"message": "name already exists on this account"}],
+                },
+            )
+        raise AssertionError("nothing else should be attempted")
+
+    with pytest.raises(skill_repository.RepositoryError) as caught:
+        _github_stub(handle)
+    assert caught.value.code == "repository.name_taken"
+    assert caught.value.status == 409
+
+
+def test_a_repository_name_is_checked_before_github_is_asked() -> None:
+    """GitHub answers a bad name with a validation array that reads like an API dump."""
+    import asyncio
+
+    import pytest
+
+    from app import skill_repository
+
+    with pytest.raises(skill_repository.RepositoryError) as caught:
+        asyncio.run(skill_repository.create_from_template("ghp", "not a repo name!"))
+    assert caught.value.code == "repository.invalid_name"
+    assert caught.value.status == 400
