@@ -2834,6 +2834,73 @@ async def record_connector_status(agent_id: str, message: dict[str, Any]) -> Non
     )
 
 
+PROMPT_FAILURE_LIMIT = 2_000
+
+# What the agent reports, and what a person reading a chat needs told. The headline says
+# whose problem it is and whether waiting will help; the agent's own message follows, so
+# the provider's wording is never thrown away.
+PROMPT_FAILURES = {
+    "rate_limit": (
+        "The model provider is rate-limiting this agent.",
+        "The reply was refused because too many requests reached the provider. Waiting "
+        "and asking again usually works; if it keeps happening, the agent is sharing a "
+        "limit with something else.",
+    ),
+    "quota": (
+        "The model provider refused this agent on billing.",
+        "The account behind the agent's model is out of quota or credit. Waiting will "
+        "not help — the provider's plan has to be topped up or raised.",
+    ),
+    "overloaded": (
+        "The model provider is overloaded.",
+        "The provider turned the request away because it is busy, not because anything "
+        "here is wrong. Asking again shortly usually works.",
+    ),
+    "auth": (
+        "The agent could not authenticate with its model provider.",
+        "Its credential was refused. Sign in again, or set the API key the LLM profile "
+        "names, on the agent's Models page.",
+    ),
+    "no_model": (
+        "The agent has no usable model.",
+        "Choose a provider and model for it on the agent's Models page.",
+    ),
+    "error": (
+        "The agent could not finish this reply.",
+        "",
+    ),
+}
+
+
+def prompt_failure_message(message: dict[str, Any]) -> dict[str, Any] | None:
+    """What to record when a prompt ends in an error, or nothing when it did not.
+
+    A failed prompt used to reach nobody: a reply is recorded only when there is one, so
+    a provider refusing to serve the request was indistinguishable from an agent that
+    simply went quiet. It is recorded as an **event** rather than as speech — the agent
+    did not say this, the control plane did — which is the same shape a scheduled run's
+    report and a connector's status already use.
+
+    A cancelled prompt is not a failure: somebody stopped it on purpose.
+    """
+    if str(message.get("status", "")) != "error":
+        return None
+    reason = str(message.get("reason") or "error")
+    headline, advice = PROMPT_FAILURES.get(reason, PROMPT_FAILURES["error"])
+    detail = str(message.get("error", "")).strip()[:PROMPT_FAILURE_LIMIT]
+    wait = safe_nonnegative_int(message.get("retry_after_seconds"))
+    if wait:
+        advice = f"{advice} The provider asked for {wait} seconds.".strip()
+    body = "\n\n".join(part for part in (advice, detail) if part)
+    return {
+        "text": f"{headline}\n\n{body}".strip(),
+        "kind": "prompt_failed",
+        "outcome": "error",
+        "subject": reason,
+        "duration": "",
+    }
+
+
 async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
     """Turn a finished scheduled run into a direct message with a resumable thread.
 
@@ -4798,6 +4865,10 @@ async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[d
                 {
                     "source_id": row["id"],
                     "name": row["name"],
+                    # The agent keeps this beside its copy and hands it back when it has
+                    # an edit of its own, which is what turns the answer to a sync into
+                    # a compare-and-set rather than a race.
+                    "version": skill_version(row),
                     "content": skill_repository.with_skill_identity(
                         row["content"], row["id"]
                     ),
@@ -4822,10 +4893,6 @@ async def account_resources_for(user_id: str, agent_id: str) -> dict[str, list[d
                 {
                     "source_id": row["id"],
                     "name": row["name"],
-                    # The agent keeps this beside its copy and hands it back when it has
-                    # an edit of its own, which is what turns the answer to a sync into
-                    # a compare-and-set rather than a race.
-                    "version": skill_version(row),
                     "content": skill_repository.with_skill_identity(
                         row["content"], row["id"]
                     ),
@@ -6541,7 +6608,12 @@ async def agent_socket(ws: WebSocket):
                     direct = conversation == agent_id or (
                         thread and thread.get("agent_id") == agent_id
                     )
-                    if direct and final:
+                    # A failure goes where the reply would have gone, so the answer to
+                    # "why has it not said anything?" is in the conversation that asked
+                    # rather than only in the agent's log.
+                    failure = prompt_failure_message(message)
+                    recorded = {"text": final} if final else failure
+                    if direct and recorded:
                         timestamp = now()
                         await store.insert(
                             "messages",
@@ -6603,6 +6675,26 @@ async def agent_socket(ws: WebSocket):
                         # Whatever it was working on is answered now.
                         await react(delivery.get("message_id"), agent_id, working=False)
                         reply_id = ident()
+                        # In a room the silence is louder: everybody watching saw it
+                        # take the message and then say nothing. The event says why, and
+                        # nothing is dispatched from it — a failure is not a hand-off.
+                        if room and failure:
+                            await store.insert(
+                                "messages",
+                                {
+                                    "id": reply_id,
+                                    "room_id": room["id"],
+                                    "agent_id": None,
+                                    "thread_id": delivery.get("thread_id"),
+                                    "author_type": "agent",
+                                    "author_id": agent_id,
+                                    "trace_id": delivery["trace_id"],
+                                    "reply_to": delivery.get("source_agent_id"),
+                                    "hop": delivery["hop"],
+                                    "created": now(),
+                                    **failure,
+                                },
+                            )
                         if room and final_text and message.get("status") == "completed":
                             await store.insert(
                                 "messages",

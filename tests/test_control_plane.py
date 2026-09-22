@@ -4072,3 +4072,102 @@ def test_an_agent_cannot_push_an_edit_to_a_skill_it_may_not_see(client) -> None:
     assert untouched["content"].endswith("# Hidden\n")
     assert "Taken over" not in untouched["content"]
     assert untouched["version"] == 1
+
+
+def test_a_prompt_the_provider_refused_is_reported_in_the_conversation(client) -> None:
+    """A failed reply is an event in the thread, not silence.
+
+    A reply is recorded only when there is one, so a model provider rate-limiting the
+    agent used to look exactly like an agent that stopped answering — in a chat window
+    with nothing to distinguish the two. The agent names what refused it and the control
+    plane writes that where the reply would have gone, as an event rather than as speech.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "refused@example.test", "password": "refused-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "refused"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-refused",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        agent_id = client.get("/api/v1/agents", headers=headers).json()["items"][0][
+            "agent_id"
+        ]
+        topic = client.post(
+            f"/api/v1/agents/{agent_id}/topics",
+            headers=headers,
+            json={"text": "summarise yesterday's incident"},
+        ).json()
+        prompt = agent_receive_type(ws, "PROMPT")
+
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "error",
+                "reason": "rate_limit",
+                "error": "429 Too Many Requests: too many requests",
+                "retry_after_seconds": 30,
+            }
+        )
+        for _ in range(40):
+            inside = client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()
+            if inside["items"]:
+                break
+            time.sleep(0.05)
+
+        [event] = inside["items"]
+        # An event, so the console draws it as one instead of as something the agent said.
+        assert event["kind"] == "prompt_failed"
+        assert event["outcome"] == "error"
+        assert event["subject"] == "rate_limit"
+        assert event["text"].startswith(
+            "The model provider is rate-limiting this agent."
+        )
+        # Whether waiting helps, how long the provider asked for, and its own words.
+        assert "Waiting and asking again" in event["text"]
+        assert "30 seconds" in event["text"]
+        assert "429 Too Many Requests" in event["text"]
+
+        # A cancelled prompt is not a failure: somebody stopped it on purpose.
+        second = client.post(
+            f"/api/v1/threads/{topic['thread_id']}/messages",
+            headers=headers,
+            json={"text": "try again"},
+        )
+        assert second.status_code == 202
+        follow_up = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": follow_up["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "cancelled",
+            }
+        )
+        time.sleep(0.3)
+        kinds = [
+            item.get("kind")
+            for item in client.get(
+                f"/api/v1/threads/{topic['thread_id']}/messages", headers=headers
+            ).json()["items"]
+        ]
+        assert kinds.count("prompt_failed") == 1
