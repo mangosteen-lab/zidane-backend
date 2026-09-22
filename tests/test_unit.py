@@ -1,4 +1,5 @@
 from app.main import (
+    agent_update_available,
     mentioned_agents,
     password_hash,
     password_matches,
@@ -80,3 +81,34 @@ def test_a_rejected_token_and_an_insufficient_one_read_differently() -> None:
     assert "expired, revoked" in unauthorized.message
     assert forbidden.code == "repository.forbidden"
     assert "write access" in forbidden.message
+
+
+def test_an_agent_is_called_out_of_date_only_when_it_can_be_proved() -> None:
+    """Behind the stated release, and never on a guess.
+
+    The server is told what the newest release is rather than going to look, so the
+    comparison has to be honest about what it cannot read: a dev build, a hand-set
+    `ZIDANE_AGENT_VERSION`, an agent that never said. A badge that fires on those is
+    worse than no badge, because it fires on the agents nobody can do anything about.
+    """
+    assert agent_update_available("1.5.0", "1.6.0")
+    assert agent_update_available("1.9.0", "1.10.0"), (
+        "versions compare as numbers, not text"
+    )
+    assert agent_update_available("v1.5.0", "1.6.0"), "a v prefix is the same release"
+    # A prerelease leads to a release; it is not that release.
+    assert agent_update_available("1.6.0-rc1", "1.6.0")
+
+    assert not agent_update_available("1.6.0", "1.6.0")
+    assert not agent_update_available("1.6", "1.6.0"), (
+        "a shorter version is not a smaller one"
+    )
+    assert not agent_update_available("1.7.0", "1.6.0"), (
+        "ahead of the server is not behind it"
+    )
+    assert not agent_update_available("dev", "1.6.0")
+    assert not agent_update_available("", "1.6.0")
+    # An operator who states no release turns the whole thing off rather than marking
+    # every agent out of date.
+    assert not agent_update_available("1.5.0", "")
+    assert not agent_update_available("1.5.0", "nightly")

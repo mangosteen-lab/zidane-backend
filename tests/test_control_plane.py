@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from fastapi.testclient import TestClient
 from pymongo import MongoClient
 
+from app import main
 from app.main import ControlPlane
 from app.storage import MongoStore
 from tests.conftest import TEST_DATABASE
@@ -4171,3 +4172,74 @@ def test_a_prompt_the_provider_refused_is_reported_in_the_conversation(client) -
             ).json()["items"]
         ]
         assert kinds.count("prompt_failed") == 1
+
+
+def test_an_agent_reports_where_it_runs_and_the_server_says_when_it_is_behind(
+    client,
+) -> None:
+    """Out of date is a fact about a release, and upgrading happens on a host.
+
+    The console had the agent's version and nothing to compare it against, so an agent
+    three releases old looked exactly like a current one. The server is told the newest
+    release rather than going to find it — it schedules nothing and calls nobody — and
+    the comparison is made once, here, instead of in each view that shows an agent.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "stale@example.test", "password": "stale-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "stale"}
+    ).json()["api_key"]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-stale",
+                "version": "0.1.0",
+                "capacity": 1,
+                "hostname": "build-box-7",
+                "platform": "linux",
+                "arch": "arm64",
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        agent = client.get("/api/v1/agents", headers=headers).json()["items"][0]
+
+    assert agent["agent_version"] == "0.1.0"
+    assert agent["update_available"] is True
+    assert agent["latest_version"] == main.LATEST_AGENT_VERSION
+    # Which host to run the upgrade on is half of knowing an agent is out of date. The
+    # agent has always said this on REGISTER; it was simply never kept.
+    assert agent["hostname"] == "build-box-7"
+    assert agent["platform"] == "linux"
+    assert agent["arch"] == "arm64"
+
+    # An agent on the current release is not nagged.
+    current = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "current"}
+    ).json()["api_key"]
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": current,
+                "name": "worker-current",
+                "version": main.LATEST_AGENT_VERSION,
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        rows = {
+            item["name"]: item
+            for item in client.get("/api/v1/agents", headers=headers).json()["items"]
+        }
+    assert rows["worker-current"]["update_available"] is False
+    assert rows["worker-stale"]["update_available"] is True

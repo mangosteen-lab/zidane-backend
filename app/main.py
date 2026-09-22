@@ -1635,6 +1635,55 @@ async def online_agent_ids(agent_ids: list[str]) -> set[str]:
     return held
 
 
+# The newest agent release this control plane knows about.
+#
+# Stated rather than discovered. The server runs no scheduler and makes no outbound calls
+# of its own, so polling a release feed for this would be the first of both; the operator
+# who publishes an agent release is the one who knows, and they set it here when they
+# deploy. Empty turns the whole thing off — an unset value must not read as "everything
+# is out of date", and a wrong nag is worse than no nag.
+LATEST_AGENT_VERSION = os.getenv("ZIDANE_AGENT_LATEST_VERSION", "1.6.0").strip()
+
+
+def version_parts(value: Any) -> tuple[tuple[int, ...], int] | None:
+    """`1.6.0` as something comparable, or nothing when it is not a version at all.
+
+    The second element orders a prerelease before the release it leads to: `1.6.0-rc1`
+    is not 1.6.0. Anything unparseable — a dev build, a hand-set `ZIDANE_AGENT_VERSION`,
+    an empty string from an agent that never said — returns nothing, and nothing is
+    never called out of date: an agent whose version we cannot read is not evidence that
+    it is old.
+    """
+    text = str(value or "").strip().lstrip("vV")
+    if not text:
+        return None
+    release, _, prerelease = text.partition("-")
+    fields = release.split(".")
+    if not fields or not all(field.isdigit() for field in fields):
+        return None
+    return tuple(int(field) for field in fields[:3]), 0 if prerelease else 1
+
+
+def agent_update_available(version: Any, latest: str | None = None) -> bool:
+    """Whether this agent is behind the release the server was told about.
+
+    `latest` omitted means the configured one; `latest` empty means none was stated,
+    and nothing is behind a release nobody named. Those have to be different, or the
+    way to turn this off would read as the way to accept the default.
+    """
+    running = version_parts(version)
+    newest = version_parts(LATEST_AGENT_VERSION if latest is None else latest)
+    if not running or not newest:
+        return False
+    # A shorter version is not a smaller one: 1.6 and 1.6.0 are the same release.
+    width = max(len(running[0]), len(newest[0]))
+
+    def padded(parts: tuple[tuple[int, ...], int]) -> tuple[int, ...]:
+        return parts[0] + (0,) * (width - len(parts[0])) + (parts[1],)
+
+    return padded(running) < padded(newest)
+
+
 async def agent_payload(
     row: dict[str, Any],
     *,
@@ -1664,6 +1713,10 @@ async def agent_payload(
         working = await working_agent_ids([agent_id])
     data["online"] = agent_id in online
     data["working"] = data["online"] and agent_id in working
+    # What the console needs to say "this one is behind" without knowing the release
+    # itself: the comparison is made here, once, rather than in every view that shows it.
+    data["latest_version"] = LATEST_AGENT_VERSION or None
+    data["update_available"] = agent_update_available(data["agent_version"])
     return data
 
 
@@ -6365,6 +6418,12 @@ async def agent_socket(ws: WebSocket):
                         "user_id": auth["user_id"],
                         "name": registered_name,
                         "version": message.get("version", ""),
+                        # Told on every REGISTER and never kept until now. An upgrade is
+                        # a command somebody runs on a host, so which host it is is half
+                        # of what "this agent is out of date" has to say.
+                        "hostname": str(message.get("hostname", ""))[:200],
+                        "platform": str(message.get("platform", ""))[:40],
+                        "arch": str(message.get("arch", ""))[:40],
                         "description": registered_description,
                         "capacity": registered_capacity,
                         "status": "ONLINE",
