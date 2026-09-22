@@ -408,10 +408,19 @@ async def _generate_from_template(
             f"{payload.get('owner') or 'this account'} already has a repository called"
             f" {payload['name']}",
         )
-    if response.status_code in {404, 422}:
-        # Either the template lost its flag or GitHub will not say why. Both are
-        # answerable by copying the files instead, which needs nothing of the template
-        # but that it is public.
+    if response.status_code in {403, 404, 422}:
+        # Answerable by copying the files instead, whatever the reason.
+        #
+        # 403 is the one that matters, and it is not a misconfiguration: this call is a
+        # write against the *template's* path, a public repository the account does not
+        # own, and a fine-grained token cannot make it however its permissions are set.
+        # GitHub lists it among the things those tokens cannot do — "contribute to
+        # public repos where the user is not a member" — so the person who carefully
+        # ticked Administration and Contents is refused for a reason no permission
+        # screen mentions. Copying reads the template unauthenticated and creates under
+        # the token's own owner, which is exactly what a fine-grained token can do.
+        #
+        # 404 and 422 are the template having lost its flag, or GitHub declining to say.
         raise RepositoryError(
             502,
             "repository.template_unusable",
@@ -538,11 +547,16 @@ async def create_from_template(
     """Create a repository for this account's resources, filled from the template.
 
     GitHub generates it from the template in one call, which is the path that leaves no
-    moment where the repository exists and is empty. That needs the template flagged as
-    one in its own settings — a flag on a repository this account does not own, which
-    can be turned off by somebody who has never heard of this feature. So a template
-    GitHub will not generate from falls back to copying its files, and the person
-    creating their first repository never finds out either way.
+    moment where the repository exists and is empty. It needs a token that may write to
+    the *template's* path — the call is `POST /repos/{template}/generate` — so it works
+    with a classic `repo` token and **not** with a fine-grained one, which GitHub does
+    not let contribute to a public repository its owner is not a member of. It also
+    needs the template still flagged as one in its own settings.
+
+    So anything but a name clash falls back to copying the files: read the template
+    unauthenticated, create the repository under the token's own owner, commit the
+    blobs. Every step of that is something a fine-grained token can do, which is why the
+    fallback is not a rare path — it is the normal one for half the tokens people bring.
 
     Whichever path runs, the result is the template's contents with none of its history:
     a starting point rather than a fork.

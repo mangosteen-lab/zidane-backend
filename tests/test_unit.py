@@ -303,15 +303,67 @@ def test_a_repository_name_is_checked_before_github_is_asked() -> None:
     assert caught.value.status == 400
 
 
-def test_a_token_that_cannot_create_is_not_told_to_fix_contents() -> None:
-    """The refusal somebody actually hits, answered with the permission they need.
+def test_a_fine_grained_token_refused_by_generate_still_gets_its_repository() -> None:
+    """The refusal no permission screen explains, answered by not needing that call.
 
-    A fine-grained token set up the way the settings behind the dialog describe —
-    Contents: Read and write on one repository — is exactly the token that cannot
-    create one, and the generic 403 sent people to check the half that was correct.
-    Creating is Administration, and the part that catches people is the repository
-    access beside it: a repository that does not exist yet is not one of the selected
-    ones a token was limited to.
+    `POST /repos/{template}/generate` writes to the template's own path — a public
+    repository this account does not own — and GitHub does not let a fine-grained token
+    contribute to one of those however its permissions are set. Somebody who carefully
+    ticked Administration and Contents is refused for a reason nothing in front of them
+    mentions. Copying reads the template unauthenticated and creates under the token's
+    own owner, which is precisely what such a token can do.
+    """
+    import httpx
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/generate"):
+            return httpx.Response(
+                403,
+                json={"message": "Resource not accessible by personal access token"},
+            )
+        if path == "/repos/mangosteen-lab/zidane-resource":
+            return httpx.Response(200, json={"default_branch": "master"})
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/trees/"):
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "README.md", "sha": "b1", "size": 5}
+                    ],
+                },
+            )
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/blobs/"):
+            return httpx.Response(200, json={"content": "aGk="})
+        if path == "/user/repos":
+            return httpx.Response(201, json={**GENERATED, "default_branch": "main"})
+        if path.endswith("/git/blobs"):
+            return httpx.Response(201, json={"sha": "new-blob"})
+        if path.endswith("/git/trees"):
+            return httpx.Response(201, json={"sha": "tree-sha"})
+        if path.endswith("/git/commits"):
+            return httpx.Response(201, json={"sha": "commit-sha"})
+        if path.endswith("/git/refs"):
+            return httpx.Response(201, json={})
+        raise AssertionError(f"unexpected {request.method} {path}")
+
+    created, seen, _ = _github_stub(handle)
+
+    assert created["url"] == "https://github.com/ada/zidane-resources"
+    # The template is read without the token, which is why the refusal above does not
+    # follow the fallback into reading it.
+    assert ("GET", "/repos/mangosteen-lab/zidane-resource") in seen
+    assert ("POST", "/user/repos") in seen
+
+
+def test_a_token_that_cannot_create_anything_says_what_is_missing() -> None:
+    """When even the fallback's own creation call is refused, the advice is the token's.
+
+    `_fail_for` answers a 403 with advice about Contents, which is right for every other
+    call here and wrong for this one: creating a repository is an Administration
+    permission, and the part that catches people is the repository access beside it — a
+    token limited to selected repositories cannot cover one that does not exist yet.
     """
     import httpx
     import pytest
@@ -319,9 +371,26 @@ def test_a_token_that_cannot_create_is_not_told_to_fix_contents() -> None:
     from app import skill_repository
 
     def handle(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/generate"):
+        path = request.url.path
+        if path.endswith("/generate"):
+            return httpx.Response(403, json={"message": "no"})
+        if path == "/repos/mangosteen-lab/zidane-resource":
+            return httpx.Response(200, json={"default_branch": "master"})
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/trees/"):
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [
+                        {"type": "blob", "path": "README.md", "sha": "b1", "size": 5}
+                    ],
+                },
+            )
+        if path.startswith("/repos/mangosteen-lab/zidane-resource/git/blobs/"):
+            return httpx.Response(200, json={"content": "aGk="})
+        if path == "/user/repos":
             return httpx.Response(403, json={"message": "Resource not accessible"})
-        raise AssertionError("a token that cannot create cannot copy either")
+        raise AssertionError(f"unexpected {request.method} {path}")
 
     with pytest.raises(skill_repository.RepositoryError) as caught:
         _github_stub(handle)
