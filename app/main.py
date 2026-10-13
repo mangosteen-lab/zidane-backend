@@ -5222,7 +5222,9 @@ ACTIVITY_FIELDS = ["author_type", "author_id", "text", "kind", "outcome", "creat
 # Marks for conversations that no longer exist are swept once there are enough of them
 # to be worth a query; below this they cost nothing and are never reported.
 READ_MARK_CAP = 2_000
-READ_MARK_KEY = re.compile(r"^(?:room|agent|thread):[A-Za-z0-9_-]{1,64}$")
+# A conversation id reaches us from the agent for a scheduled run, and a mark is a
+# field path in one document, where a dot would mean something else entirely.
+READ_MARK_KEY = re.compile(r"^(?:room|agent|thread):[A-Za-z0-9_-]{1,200}$")
 
 
 def read_key(kind: str, conversation_id: str) -> str:
@@ -5413,6 +5415,11 @@ async def chat_activity(p: Principal = Depends(principal)):
         sort=[("last_activity", -1)],
         limit=ACTIVITY_THREAD_LIMIT,
     )
+    # A conversation whose id cannot be a mark could never be read, so it is left out
+    # rather than listed as something nobody can clear.
+    threads = [
+        row for row in threads if READ_MARK_KEY.match(read_key("thread", row["id"]))
+    ]
     thread_ids = [row["id"] for row in threads]
     thread_counts = await store.group_count(
         "messages", {"thread_id": {"$in": thread_ids}, **incoming}, "thread_id"
