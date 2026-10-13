@@ -735,6 +735,12 @@ class RoomMessage(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
 
 
+class ReadMarks(BaseModel):
+    """What has been read, named by conversation and counted in messages."""
+
+    marks: dict[str, int] = Field(default_factory=dict)
+
+
 class SyncRequest(BaseModel):
     config_map_ids: list[str] = Field(default_factory=list)
 
@@ -5206,39 +5212,246 @@ async def list_rooms(p: Principal = Depends(principal)):
     return {"items": [room_payload(r) for r in await visible_rooms(p.user_id)]}
 
 
+# The inbox is a list of what to read next, not an archive: a conversation that has not
+# moved in the last two hundred is not what somebody is looking for.
+ACTIVITY_THREAD_LIMIT = 200
+# A line of the newest message, enough for a row to say what it is about.
+ACTIVITY_PREVIEW_CHARS = 160
+# What a reader triages by, read straight off the newest message nobody has read.
+ACTIVITY_FIELDS = ["author_type", "author_id", "text", "kind", "outcome", "created"]
+# Marks for conversations that no longer exist are swept once there are enough of them
+# to be worth a query; below this they cost nothing and are never reported.
+READ_MARK_CAP = 2_000
+READ_MARK_KEY = re.compile(r"^(?:room|agent|thread):[A-Za-z0-9_-]{1,64}$")
+
+
+def read_key(kind: str, conversation_id: str) -> str:
+    """How a conversation is named in the read map.
+
+    A room and an agent could share an id, and a conversation hangs off both, so the
+    kind is part of the key rather than something a reader has to infer.
+    """
+    return f"{kind}:{conversation_id}"
+
+
+def mentions_person(text: str, name: str) -> bool:
+    """Whether this message writes to this person by name.
+
+    `@all` is not one: in a room it dispatches to every agent, which is the opposite of
+    a message addressed to somebody. A name with a space in it is matched whole, so
+    "@Ada Lovelace" is a mention of her and "@Ada" alone is not.
+    """
+    if not name:
+        return False
+    return bool(
+        re.search(rf"@{re.escape(name)}(?![\w-])", text or "", flags=re.IGNORECASE)
+    )
+
+
+async def working_threads(thread_ids: list[str]) -> set[str]:
+    """Conversations an agent is answering right now.
+
+    Read from the deliveries, like `working_on`, and bounded by the same window: a
+    delivery left behind by a disconnect is not work in progress.
+    """
+    if not thread_ids:
+        return set()
+    cutoff = now() - WORKING_TTL_SECONDS
+    return {
+        delivery["thread_id"]
+        for collection in ("chat_deliveries", "prompt_deliveries")
+        for delivery in await store.find_many(
+            collection,
+            {"thread_id": {"$in": thread_ids}, "status": "sent"},
+            limit=500,
+        )
+        if delivery["created"] > cutoff and delivery.get("thread_id")
+    }
+
+
+async def conversation_read_marks(
+    user_id: str, totals: dict[str, int], alive: dict[str, Any]
+) -> dict[str, int]:
+    """This person's read marks for the conversations being reported.
+
+    The first read of all seeds the map from the totals as they stand: read tracking
+    starts the day somebody signs in to it, and an account with a year of history behind
+    it should not open to a year of unread. After that a conversation with no mark is
+    entirely unread, which is what makes a new agent announce itself.
+    """
+    if await store.seed_read_marks(user_id, totals):
+        return dict(totals)
+    marks = await store.read_marks(user_id)
+    if len(marks) > READ_MARK_CAP:
+        await prune_read_marks(user_id, marks, alive)
+    return {key: int(marks.get(key, 0)) for key in totals}
+
+
+async def prune_read_marks(
+    user_id: str, marks: dict[str, int], alive: dict[str, Any]
+) -> None:
+    """Forget marks for rooms, agents and conversations that are gone.
+
+    Only once the map is big enough to be worth the query that answers what still
+    exists — which is every conversation, not just the ones the rail is reporting.
+    """
+    live = {read_key("room", item) for item in alive["room_ids"]}
+    live |= {read_key("agent", item) for item in alive["agent_ids"]}
+    live |= {
+        read_key("thread", row["id"])
+        for row in await store.find_many("threads", alive["threads"], fields=["id"])
+    }
+    await store.forget_read_marks(user_id, [key for key in marks if key not in live])
+
+
+async def activity_speakers(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """What to call whoever spoke last in each of these conversations.
+
+    An agent in a shared room is somebody else's, so the name cannot come from the
+    caller's own roster; a person's comes from the same place the transcript reads it.
+    """
+    people = await user_names(
+        {
+            row["author_id"]
+            for row in rows
+            if row.get("author_type") == "user" and row.get("author_id")
+        }
+    )
+    agents = await store.find_many(
+        "agents",
+        {
+            "id": {
+                "$in": sorted(
+                    {
+                        row["author_id"]
+                        for row in rows
+                        if row.get("author_type") != "user" and row.get("author_id")
+                    }
+                )
+            }
+        },
+        fields=["id", "name"],
+    )
+    return people | {row["id"]: row["name"] for row in agents}
+
+
+def activity_facts(
+    newest: dict[str, Any] | None, named: dict[str, str], my_name: str
+) -> dict[str, Any]:
+    """The newest thing nobody has read, and whether it is addressed to this person.
+
+    Facts only: whether a failed run outranks a mention is the console's to decide, and
+    it is the one that knows what it has room to show.
+    """
+    if not newest:
+        return {"newest": None, "mention": False}
+    text = newest.get("text") or ""
+    return {
+        "newest": {
+            "author_type": newest.get("author_type"),
+            "author_name": named.get(newest.get("author_id") or "", "Somebody"),
+            "text": text[:ACTIVITY_PREVIEW_CHARS],
+            # Present only on a message the control plane generated — a failed run, a
+            # connector that went down, a reply the provider refused — never on one
+            # somebody wrote.
+            "kind": newest.get("kind"),
+            "outcome": newest.get("outcome"),
+            "created": newest.get("created"),
+        },
+        # Written to this person by name, which is not the same as having been said near
+        # them.
+        "mention": mentions_person(text, my_name),
+    }
+
+
 @app.get("/api/v1/chat/activity")
 async def chat_activity(p: Principal = Depends(principal)):
-    """How much each conversation has been said in, and when it last was.
+    """What has been said in every conversation, what is unread, and what wants reading.
 
     The browser cannot work out what is unread on a conversation it is not looking at
-    without polling every one of them, so this answers for the whole rail in two queries.
-    It reports a *running total* of messages the account did not write rather than a
-    count since some timestamp: the browser remembers the total it had seen when it last
-    read a conversation, and the difference is what is new. Two integers cannot disagree
-    about a clock the way two timestamps can. In a shared room what somebody else wrote
-    is as new as what an agent did.
+    without polling every one of them, so this answers for the whole rail at once. It
+    reports a *running total* of messages the account did not write rather than a count
+    since some timestamp: the difference from the read mark is what is new. Two integers
+    cannot disagree about a clock the way two timestamps can. In a shared room what
+    somebody else wrote is as new as what an agent did.
 
-    Read-only and derived — nothing here is stored, and read state stays in the browser.
+    A room's and an agent's total is its **main stream** alone; every conversation
+    opened on it carries its own. That is what keeps a badge honest — looking at a
+    room's list of topics reads the list, not the replies inside twenty conversations
+    nobody has opened — and it is what gives the inbox something to list. Conversations
+    are listed only while they are unread, newest first, each with the facts a reader
+    triages by: who spoke, what it was, whether it names them, whether an agent is still
+    working on it. A main stream carries the same facts, because that is where an event
+    with no conversation lands — a failed scheduled run, a connector that went down.
     """
     rooms = await visible_rooms(p.user_id)
     agents = await store.find_many("agents", {"user_id": p.user_id})
     room_ids = [room["id"] for room in rooms]
     agent_ids = [agent["id"] for agent in agents]
     incoming = {"author_id": {"$ne": p.user_id}}
-    room_query = {"room_id": {"$in": room_ids}, **incoming}
-    agent_query = {"agent_id": {"$in": agent_ids}, **incoming}
-    room_counts, room_newest, agent_counts, agent_newest = (
-        await store.group_count("messages", room_query, "room_id"),
-        await store.group_max("messages", room_query, "room_id", "created"),
-        await store.group_count("messages", agent_query, "agent_id"),
-        await store.group_max("messages", agent_query, "agent_id", "created"),
+    # The main stream alone: what was said inside a conversation is that conversation's
+    # to count, or opening a room would read every reply in it.
+    stream = {"thread_id": None}
+    room_query = {"room_id": {"$in": room_ids}, **stream, **incoming}
+    agent_query = {"agent_id": {"$in": agent_ids}, **stream, **incoming}
+    room_counts = await store.group_count("messages", room_query, "room_id")
+    agent_counts = await store.group_count("messages", agent_query, "agent_id")
+    room_newest = await store.group_newest(
+        "messages", room_query, "room_id", "created", ACTIVITY_FIELDS
     )
+    agent_newest = await store.group_newest(
+        "messages", agent_query, "agent_id", "created", ACTIVITY_FIELDS
+    )
+    # Every conversation the caller can see, whichever side it hangs off: a room thread
+    # is reached through membership, a direct one through owning the agent.
+    thread_scope = {
+        "$or": [{"room_id": {"$in": room_ids}}, {"agent_id": {"$in": agent_ids}}]
+    }
+    threads = await store.find_many(
+        "threads",
+        thread_scope,
+        sort=[("last_activity", -1)],
+        limit=ACTIVITY_THREAD_LIMIT,
+    )
+    thread_ids = [row["id"] for row in threads]
+    thread_counts = await store.group_count(
+        "messages", {"thread_id": {"$in": thread_ids}, **incoming}, "thread_id"
+    )
+    totals = (
+        {read_key("room", item): room_counts.get(item, 0) for item in room_ids}
+        | {read_key("agent", item): agent_counts.get(item, 0) for item in agent_ids}
+        | {read_key("thread", item): thread_counts.get(item, 0) for item in thread_ids}
+    )
+    marks = await conversation_read_marks(
+        p.user_id,
+        totals,
+        {"room_ids": room_ids, "agent_ids": agent_ids, "threads": thread_scope},
+    )
+    unread = [
+        row
+        for row in threads
+        if thread_counts.get(row["id"], 0) > marks.get(read_key("thread", row["id"]), 0)
+    ]
+    listed = [row["id"] for row in unread]
+    thread_newest = await store.group_newest(
+        "messages",
+        {"thread_id": {"$in": listed}, **incoming},
+        "thread_id",
+        "created",
+        ACTIVITY_FIELDS,
+    )
+    working = await working_threads(listed)
+    named = await activity_speakers(
+        [*room_newest.values(), *agent_newest.values(), *thread_newest.values()]
+    )
+    my_name = display_name(await store.find_one("users", {"id": p.user_id}))
     return {
         "rooms": [
             {
                 "room_id": room_id,
                 "messages": room_counts.get(room_id, 0),
-                "last_message_at": room_newest.get(room_id),
+                "last_message_at": (room_newest.get(room_id) or {}).get("created"),
+                **activity_facts(room_newest.get(room_id), named, my_name),
             }
             for room_id in room_ids
         ],
@@ -5246,11 +5459,49 @@ async def chat_activity(p: Principal = Depends(principal)):
             {
                 "agent_id": agent_id,
                 "messages": agent_counts.get(agent_id, 0),
-                "last_message_at": agent_newest.get(agent_id),
+                "last_message_at": (agent_newest.get(agent_id) or {}).get("created"),
+                **activity_facts(agent_newest.get(agent_id), named, my_name),
             }
             for agent_id in agent_ids
         ],
+        "threads": [
+            {
+                "thread_id": row["id"],
+                "room_id": row.get("room_id"),
+                "agent_id": row.get("agent_id"),
+                "title": row.get("title") or "Untitled conversation",
+                "status": row.get("status", "live"),
+                "messages": thread_counts.get(row["id"], 0),
+                "last_message_at": (thread_newest.get(row["id"]) or {}).get("created")
+                or row.get("last_activity", row["created"]),
+                # Still being answered — the one state that is happening rather than
+                # being the case.
+                "working": row["id"] in working,
+                **activity_facts(thread_newest.get(row["id"]), named, my_name),
+            }
+            for row in unread
+        ],
+        # What this account has read, so a second browser agrees with the first.
+        "read": marks,
     }
+
+
+@app.put("/api/v1/chat/read")
+async def mark_conversations_read(body: ReadMarks, p: Principal = Depends(principal)):
+    """Record how much of each conversation this person has read.
+
+    Account state rather than browser state, so reading a conversation on a laptop does
+    not leave it unread on the machine in the next room. Written with `$max`: marks only
+    ever go up, which is what makes it safe for two tabs — or two machines — to report
+    at once without one of them un-reading what the other read.
+    """
+    marks = {
+        key: max(0, int(value))
+        for key, value in list(body.marks.items())[:READ_MARK_CAP]
+        if READ_MARK_KEY.match(key)
+    }
+    await store.mark_read(p.user_id, marks)
+    return {"marks": len(marks)}
 
 
 @app.post("/api/v1/rooms", status_code=201)

@@ -1,6 +1,7 @@
 from app.main import (
     agent_update_available,
     mentioned_agents,
+    mentions_person,
     password_hash,
     password_matches,
     visible_to_agent,
@@ -13,6 +14,20 @@ def test_password_hashes_are_salted_and_verified() -> None:
     assert first != second
     assert password_matches("correct-horse-battery", first)
     assert not password_matches("wrong-password", first)
+
+
+def test_a_person_is_mentioned_by_their_whole_name_and_never_by_at_all() -> None:
+    """What puts a conversation at the top of somebody's inbox, and what does not."""
+    assert mentions_person("@Ada can you look?", "Ada")
+    assert mentions_person("thanks @ada", "Ada")
+    assert mentions_person("@Ada Lovelace please", "Ada Lovelace")
+    # A longer name that merely starts with theirs is somebody else.
+    assert not mentions_person("@Adam will know", "Ada")
+    assert not mentions_person("@Ada-Two is on it", "Ada")
+    # Said near them, not to them: `@all` dispatches to the agents in a room.
+    assert not mentions_person("@all status please", "Ada")
+    assert not mentions_person("ada is away", "Ada")
+    assert not mentions_person("@Ada", "")
 
 
 def test_mentions_are_exact_case_insensitive_and_excludable() -> None:

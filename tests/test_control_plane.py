@@ -2510,10 +2510,20 @@ def test_chat_activity_counts_what_the_account_did_not_write(client) -> None:
             "room_id": room_id,
             "messages": 0,
             "last_message_at": None,
+            "newest": None,
+            "mention": False,
         }
         assert activity["agents"] == [
-            {"agent_id": agent_id, "messages": 0, "last_message_at": None}
+            {
+                "agent_id": agent_id,
+                "messages": 0,
+                "last_message_at": None,
+                "newest": None,
+                "mention": False,
+            }
         ]
+        # Nothing unread, so nothing to open: the inbox lists conversations, not history.
+        assert activity["threads"] == []
 
         # What the account writes is never unread to it.
         client.post(
@@ -2556,6 +2566,148 @@ def test_chat_activity_counts_what_the_account_did_not_write(client) -> None:
             ]
             == 0
         )
+
+
+def test_an_unread_conversation_is_listed_with_what_it_needs_to_be_triaged(
+    client,
+) -> None:
+    """The inbox: every conversation with something new, and why it is worth opening."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "inbox@example.test", "password": "inbox-password-1"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "inbox"}
+    ).json()["api_key"]
+    # The first read is the moment read tracking starts, and it starts with nothing new.
+    assert client.get("/api/v1/chat/activity", headers=headers).json()["threads"] == []
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-inbox",
+                "version": "1.0.0",
+                "capacity": 2,
+                "capabilities": {},
+            }
+        )
+        agent_id = agent_receive(ws)["agent_id"]
+        topic = client.post(
+            f"/api/v1/agents/{agent_id}/topics",
+            headers=headers,
+            json={"text": "why is the nightly build red?"},
+        ).json()
+        prompt = agent_receive_type(ws, "PROMPT")
+
+        # Asked but not yet answered: the conversation is being worked on, and what the
+        # account itself wrote is never unread to it.
+        working = client.get("/api/v1/chat/activity", headers=headers).json()
+        assert working["agents"][0]["messages"] == 0
+        assert [item["thread_id"] for item in working["threads"]] == []
+
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": topic["thread_id"],
+                "status": "completed",
+                "final_text": "The cache mount went read-only.",
+            }
+        )
+        for _ in range(40):
+            activity = client.get("/api/v1/chat/activity", headers=headers).json()
+            if activity["threads"]:
+                break
+            time.sleep(0.05)
+
+        # The reply is unread in its own conversation, not on the agent's main stream:
+        # looking at the list of topics cannot read what is inside twenty of them.
+        assert activity["agents"][0]["messages"] == 0
+        assert len(activity["threads"]) == 1
+        conversation = activity["threads"][0]
+        assert conversation["thread_id"] == topic["thread_id"]
+        assert conversation["title"] == "why is the nightly build red?"
+        assert conversation["agent_id"] == agent_id
+        assert conversation["messages"] == 1
+        assert conversation["working"] is False
+        assert conversation["mention"] is False
+        assert conversation["newest"]["author_name"] == "worker-inbox"
+        assert conversation["newest"]["text"] == "The cache mount went read-only."
+        # Nothing the control plane generated, so no event to draw it as.
+        assert conversation["newest"]["kind"] is None
+
+        # Reading it is one call for however many conversations were read at once.
+        marked = client.put(
+            "/api/v1/chat/read",
+            headers=headers,
+            json={"marks": {f"thread:{topic['thread_id']}": 1}},
+        )
+        assert marked.status_code == 200
+        settled = client.get("/api/v1/chat/activity", headers=headers).json()
+        assert settled["threads"] == []
+        assert settled["read"][f"thread:{topic['thread_id']}"] == 1
+
+
+def test_read_marks_are_account_state_and_only_ever_go_up(client) -> None:
+    """Read on one machine, read on the next — and no stale tab can un-read it."""
+    signup = client.post(
+        "/api/v1/auth/signup",
+        json={"email": "read-marks@example.test", "password": "read-marks-1"},
+    ).json()
+    laptop = {"Authorization": "Bearer " + signup["access_token"]}
+    room_id = client.get("/api/v1/rooms", headers=laptop).json()["items"][0]["room_id"]
+    client.get("/api/v1/chat/activity", headers=laptop)
+
+    client.put(
+        "/api/v1/chat/read",
+        headers=laptop,
+        json={"marks": {f"room:{room_id}": 7}},
+    )
+    # A tab that still thinks four is where it got to cannot drag the mark back down.
+    client.put(
+        "/api/v1/chat/read",
+        headers=laptop,
+        json={"marks": {f"room:{room_id}": 4}},
+    )
+    assert (
+        client.get("/api/v1/chat/activity", headers=laptop).json()["read"][
+            f"room:{room_id}"
+        ]
+        == 7
+    )
+
+    # Another browser, signed in to the same account, agrees with the first — which is
+    # the whole point of the marks living here rather than in `localStorage`.
+    desk = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/login",
+            json={"email": "read-marks@example.test", "password": "read-marks-1"},
+        ).json()["access_token"]
+    }
+    assert (
+        client.get("/api/v1/chat/activity", headers=desk).json()["read"][
+            f"room:{room_id}"
+        ]
+        == 7
+    )
+
+    # Nothing else is writable through this route: a key naming no conversation, or one
+    # shaped like a Mongo path, is dropped rather than stored.
+    assert client.put(
+        "/api/v1/chat/read",
+        headers=laptop,
+        json={"marks": {"marks.$set": 3, "room:../../etc": 1, "nonsense": 9}},
+    ).json() == {"marks": 0}
+    assert (
+        "nonsense"
+        not in client.get("/api/v1/chat/activity", headers=laptop).json()["read"]
+    )
 
 
 def test_an_agent_can_be_given_an_emoji_or_a_picture(client) -> None:

@@ -241,6 +241,80 @@ class MongoStore:
             if row["_id"] and row["newest"] is not None
         }
 
+    async def group_newest(
+        self,
+        collection: str,
+        query: dict[str, Any],
+        field: str,
+        value: str,
+        fields: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """The newest document per distinct `field`, projected to `fields`.
+
+        What a conversation last had said in it, for every conversation at once: the
+        alternative is a query per thread on a poll that runs every few seconds.
+        """
+        pipeline = [
+            {"$match": query},
+            {"$sort": {value: DESCENDING}},
+            {
+                "$group": {
+                    "_id": f"${field}",
+                    "newest": {"$first": {name: f"${name}" for name in fields}},
+                }
+            },
+        ]
+        cursor = await self.db[collection].aggregate(pipeline)
+        return {row["_id"]: dict(row["newest"]) async for row in cursor if row["_id"]}
+
+    async def read_marks(self, user_id: str) -> dict[str, int]:
+        """How much of each conversation this person has read, on every screen they use.
+
+        One document per person rather than one per conversation: the whole map is read
+        on every poll of the rail, and a person has one of these, not thousands.
+        """
+        row = await self.db.read_marks.find_one({"_id": user_id})
+        if not row:
+            return {}
+        return {key: int(value) for key, value in (row.get("marks") or {}).items()}
+
+    async def seed_read_marks(self, user_id: str, marks: dict[str, int]) -> bool:
+        """Write this person's first set of marks, and say whether it was written.
+
+        `$setOnInsert` makes it the one atomic moment where a history that predates read
+        tracking counts as read; a second caller racing it finds the document there and
+        changes nothing.
+        """
+        result = await self.db.read_marks.update_one(
+            {"_id": user_id},
+            {"$setOnInsert": {"marks": marks}},
+            upsert=True,
+        )
+        return result.upserted_id is not None
+
+    async def mark_read(self, user_id: str, marks: dict[str, int]) -> None:
+        """Raise this person's marks, never lower them.
+
+        `$max` per key is what makes read state safe to write from several browsers at
+        once: a tab holding a stale count cannot un-read what another one has read.
+        """
+        if not marks:
+            return
+        await self.db.read_marks.update_one(
+            {"_id": user_id},
+            {"$max": {f"marks.{key}": value for key, value in marks.items()}},
+            upsert=True,
+        )
+
+    async def forget_read_marks(self, user_id: str, keys: list[str]) -> None:
+        """Drop marks for conversations that no longer exist."""
+        if not keys:
+            return
+        await self.db.read_marks.update_one(
+            {"_id": user_id},
+            {"$unset": {f"marks.{key}": "" for key in keys}},
+        )
+
     async def insert(self, collection: str, document: dict[str, Any]) -> dict[str, Any]:
         payload = dict(document)
         payload["_id"] = payload.pop("id")
