@@ -65,6 +65,11 @@ class MongoStore:
         await self.db.agents.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
+        await self.db.agents.create_index(
+            [("discord_binding.bot_id", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"discord_binding.bot_id": {"$type": "string"}},
+        )
         await self.db.skills.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )

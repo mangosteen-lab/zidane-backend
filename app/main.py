@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import httpx
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
 from fastapi import (
@@ -45,6 +46,12 @@ from pymongo.errors import DuplicateKeyError
 from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
 
 from app import skill_repository
+from app.discord_bridge import (
+    DiscordManager,
+    discord_snowflake,
+    discord_status_key,
+    verify_discord_bot,
+)
 from app.storage import MongoStore
 
 password_hasher = PasswordHasher()
@@ -356,9 +363,17 @@ plane = ControlPlane(store)
 async def lifespan(_: FastAPI):
     await store.start()
     await plane.start()
+    discord_task = None
     try:
+        discord_manager = DiscordManager(store, dispatch_discord_prompt)
+        discord_task = asyncio.create_task(
+            discord_manager.run(), name="discord-manager"
+        )
         yield
     finally:
+        if discord_task:
+            discord_task.cancel()
+            await asyncio.gather(discord_task, return_exceptions=True)
         await plane.stop()
         await store.close()
 
@@ -1715,6 +1730,7 @@ async def agent_payload(
     otherwise, on a timer, to draw a name and a status dot.
     """
     data = dict(row)
+    data.pop("discord_binding", None)
     agent_id = data["agent_id"] = data.pop("id")
     data["agent_version"] = data.pop("version")
     capabilities = data.get("capabilities") or {}
@@ -1918,6 +1934,104 @@ async def get_agent(agent_id: str, p: Principal = Depends(principal)):
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
     return await agent_payload(row)
+
+
+async def discord_binding_payload(binding: dict[str, Any] | None):
+    if not binding:
+        return {"binding": None}
+    status = await store.redis.get(discord_status_key(binding["revision"]))
+    return {
+        "binding": {
+            "bot_id": binding["bot_id"],
+            "bot_name": binding["bot_name"],
+            "discord_user_id": binding["discord_user_id"],
+            "status": status or "connecting",
+        }
+    }
+
+
+@app.get("/api/v1/agents/{agent_id}/discord")
+async def get_agent_discord(agent_id: str, p: Principal = Depends(principal)):
+    agent = await owned_agent(agent_id, p)
+    return await discord_binding_payload(agent.get("discord_binding"))
+
+
+@app.put("/api/v1/agents/{agent_id}/discord")
+async def bind_agent_discord(
+    agent_id: str, request: Request, p: Principal = Depends(principal)
+):
+    await owned_agent(agent_id, p)
+    # Validate the body here so request errors never reflect an invalid token back.
+    try:
+        body = await request.json()
+    except ValueError:
+        fail(400, "discord.invalid_binding", "provide a bot token and Discord user ID")
+    token = body.get("bot_token") if isinstance(body, dict) else None
+    user_id = body.get("discord_user_id") if isinstance(body, dict) else None
+    token = token.strip() if isinstance(token, str) else ""
+    user_id = user_id.strip() if isinstance(user_id, str) else None
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", token) or not discord_snowflake(
+        user_id
+    ):
+        fail(
+            400,
+            "discord.invalid_binding",
+            "provide a bot token and valid Discord user ID",
+        )
+
+    key = f"zidane:discord:verify:{p.user_id}:{int(now() // 60)}"
+    async with store.redis.pipeline(transaction=True) as attempt:
+        attempt.incr(key).expire(key, 120)
+        attempts, _ = await attempt.execute()
+    if attempts > 10:
+        fail(
+            429, "discord.rate_limited", "too many token checks, try again in a minute"
+        )
+    try:
+        bot = await verify_discord_bot(token)
+    except (httpx.HTTPError, ValueError):
+        fail(
+            502,
+            "discord.validation_unavailable",
+            "Discord could not verify the bot, try again",
+        )
+    if not bot:
+        fail(400, "discord.invalid_token", "Discord rejected the bot token")
+    if bot[0] == user_id:
+        fail(
+            400,
+            "discord.invalid_user",
+            "enter your Discord user ID instead of the bot ID",
+        )
+    binding = {
+        "bot_id": bot[0],
+        "bot_name": bot[1],
+        "discord_user_id": user_id,
+        "encrypted_token": store.crypto.encrypt(token.encode()).decode(),
+        "revision": ident(),
+    }
+    try:
+        saved = await store.update_where(
+            "agents",
+            {"id": agent_id, "user_id": p.user_id},
+            {"$set": {"discord_binding": binding}},
+        )
+    except DuplicateKeyError:
+        fail(409, "discord.bot_in_use", "this Discord bot is already bound to an agent")
+    if not saved:
+        fail(404, "agent.not_found", "agent not found")
+    return await discord_binding_payload(binding)
+
+
+@app.delete("/api/v1/agents/{agent_id}/discord")
+async def unbind_agent_discord(agent_id: str, p: Principal = Depends(principal)):
+    await owned_agent(agent_id, p)
+    await store.update_where(
+        "agents",
+        {"id": agent_id, "user_id": p.user_id},
+        {"$unset": {"discord_binding": ""}},
+    )
+    return {"binding": None}
 
 
 @app.put("/api/v1/agents/{agent_id}", status_code=202)
@@ -2370,7 +2484,11 @@ def topic_title(text: str) -> str:
 
 
 async def start_topic(
-    scope: dict[str, Any], user_id: str, text: str
+    scope: dict[str, Any],
+    user_id: str,
+    text: str,
+    *,
+    discord_binding: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Open a conversation: a message on the main stream, and a thread hanging off it.
 
@@ -2402,6 +2520,8 @@ async def start_topic(
         "created": timestamp,
         "last_activity": timestamp,
     }
+    if discord_binding:
+        thread["discord"] = discord_binding
     await store.insert("messages", message)
     await store.insert("threads", thread)
     return message, thread
@@ -2423,18 +2543,28 @@ async def open_agent_topic(
     and the stream stays a list of what has been talked about rather than one endless
     transcript.
     """
-    agent = await store.find_one("agents", {"id": agent_id})
-    if not agent:
-        fail(404, "agent.not_found", "agent not found")
-    owner(agent["user_id"], p)
+    agent = await owned_agent(agent_id, p)
+    return await dispatch_agent_topic(agent, body)
+
+
+async def dispatch_agent_topic(
+    agent: dict[str, Any],
+    body: Prompt,
+    *,
+    discord_binding: dict[str, int] | None = None,
+):
+    agent_id = agent["id"]
+    user_id = agent["user_id"]
     profile_id = await prompt_profile_id(agent, body.profile_id)
-    message, thread = await start_topic({"agent_id": agent_id}, p.user_id, body.text)
+    message, thread = await start_topic(
+        {"agent_id": agent_id}, user_id, body.text, discord_binding=discord_binding
+    )
     delivery_id = ident()
     await store.insert(
         "prompt_deliveries",
         {
             "id": delivery_id,
-            "user_id": p.user_id,
+            "user_id": user_id,
             "agent_id": agent_id,
             "thread_id": thread["id"],
             "message_id": message["id"],
@@ -2473,6 +2603,20 @@ async def open_agent_topic(
         "delivery_id": delivery_id,
         "conversation_id": thread["id"],
     }
+
+
+async def dispatch_discord_prompt(
+    agent: dict[str, Any],
+    thread: dict[str, Any] | None,
+    binding: dict[str, int],
+    text: str,
+) -> None:
+    if thread is None:
+        await dispatch_agent_topic(agent, Prompt(text=text), discord_binding=binding)
+        return
+    # The bridge has already matched the Discord sender and the thread's agent owner.
+    principal = Principal(user_id=agent["user_id"], token_id="", token_family_id="")
+    await post_thread_message(thread["id"], RoomMessage(text=text), principal)
 
 
 @app.post("/api/v1/rooms/{room_id}/topics", status_code=201)

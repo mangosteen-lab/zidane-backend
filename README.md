@@ -49,6 +49,37 @@ make check
 
 Tests use a unique MongoDB database and Redis database 15 and remove both afterward.
 
+## Discord chat
+
+Each Zidane user can connect a separate Discord bot to each agent they own. The same
+Discord user ID can be used for multiple bots. Each bot has one allowed Discord sender
+and one agent. A DM uses a dedicated conversation in that agent's web chat, and replies
+in that conversation also appear in Discord. The allowed Discord account can prompt the
+agent as its Zidane owner, so use your own Discord user ID.
+
+1. Create an app in the [Discord Developer Portal](https://discord.com/developers/applications).
+   Copy its token from **Bot**. Under **Installation**, enable **Guild Install** and the
+   `bot` scope with no extra server permissions. Use the install link to add the bot to
+   a server you share with it. The bot connects outbound and uses Discord's standard DM
+   access, so you can leave privileged intents disabled and the interactions endpoint blank.
+2. Enable **Developer Mode** in Discord under **User Settings → Advanced**. Right-click
+   your Discord profile and select **Copy User ID**.
+3. In Zidane, open **Agents → your agent → Discord**. Enter the bot token and your
+   Discord user ID, then select **Connect bot**. Zidane verifies the bot and encrypts the
+   token using the backend's master key. To replace or rotate a token, enter the new one
+   in the same panel and select **Update binding**.
+4. When the binding shows **Connected**, open the bot's profile from the shared server
+   and DM it while the agent is online. To start a fresh conversation, delete the
+   Discord conversation in Zidane's web chat and send a new DM.
+5. Repeat with a second Discord application to connect your next agent.
+
+If you used the previous environment-based setup, reconnect the same bot and Discord
+user to the same agent in the web console to resume its existing conversation. The old
+`ZIDANE_DISCORD_*` environment variables can be removed.
+
+Bindings are stored in MongoDB. In a multi-replica deployment, one backend process
+holds the Discord connections at a time. Replies can be recorded by any replica.
+
 ## Configuration
 
 | Variable | Default | Purpose |

@@ -12,6 +12,7 @@ dependencies = [
     "pymongo>=4.13",
     "redis>=6.2",
     "httpx>=0.28",
+    "discord-py>=2.6,<3",
 ]
 
 [project.optional-dependencies]
