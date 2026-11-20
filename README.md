@@ -69,9 +69,30 @@ agent as its Zidane owner, so use your own Discord user ID.
    token using the backend's master key. To replace or rotate a token, enter the new one
    in the same panel and select **Update binding**.
 4. When the binding shows **Connected**, open the bot's profile from the shared server
-   and DM it while the agent is online. To start a fresh conversation, delete the
-   Discord conversation in Zidane's web chat and send a new DM.
+   and DM it while the agent is online. A 👀 reaction means Zidane accepted your prompt.
+   Send `!new` when you want your next DM to
+   start a fresh Zidane conversation. Previous conversations and their replies
+   remain available in Zidane's web chat. Send `!threads` to list your ten most
+   recent Discord conversations and `!resume <id>` to continue one. You can also
+   resume an older Discord conversation using its full thread ID from the web chat URL.
 5. Repeat with a second Discord application to connect your next agent.
+
+### Chat in a Discord channel
+
+1. On the Discord application's **Bot** page, enable **Message Content Intent** so
+   Zidane can read follow-ups inside a thread. In the server text channel, give the bot
+   **View Channel**, **Create Public Threads**, and **Send Messages in Threads** permissions.
+   Give it **Add Reactions** and **Read Message History** for 👀 acknowledgments.
+2. In the Zidane agent's **Discord** settings, enter the server text channel's ID and
+   select **Save channel**. In Discord Developer Mode, right-click the channel and choose
+   **Copy Channel ID**. Clear the field and save to disable channel chat.
+3. In that channel, send `@YourBot your question`. The bot creates a public thread
+   attached to your message and posts the agent's reply there. Continue in the thread
+   without mentioning the bot. Each new mention in the parent channel opens a separate
+   Zidane conversation. Only the configured Discord user can prompt the agent, and
+   replies in public threads are visible to people who can see the channel.
+
+DMs keep their own separate conversations and commands.
 
 If you used the previous environment-based setup, reconnect the same bot and Discord
 user to the same agent in the web console to resume its existing conversation. The old

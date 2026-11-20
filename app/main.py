@@ -51,6 +51,7 @@ from app.discord_bridge import (
     discord_snowflake,
     discord_status_key,
     verify_discord_bot,
+    verify_discord_channel,
 )
 from app.storage import MongoStore
 
@@ -1945,6 +1946,7 @@ async def discord_binding_payload(binding: dict[str, Any] | None):
             "bot_id": binding["bot_id"],
             "bot_name": binding["bot_name"],
             "discord_user_id": binding["discord_user_id"],
+            "discord_channel_id": binding.get("discord_channel_id", ""),
             "status": status or "connecting",
         }
     }
@@ -1960,7 +1962,7 @@ async def get_agent_discord(agent_id: str, p: Principal = Depends(principal)):
 async def bind_agent_discord(
     agent_id: str, request: Request, p: Principal = Depends(principal)
 ):
-    await owned_agent(agent_id, p)
+    agent = await owned_agent(agent_id, p)
     # Validate the body here so request errors never reflect an invalid token back.
     try:
         body = await request.json()
@@ -2007,9 +2009,13 @@ async def bind_agent_discord(
         "bot_id": bot[0],
         "bot_name": bot[1],
         "discord_user_id": user_id,
+        "discord_channel_id": "",
         "encrypted_token": store.crypto.encrypt(token.encode()).decode(),
         "revision": ident(),
     }
+    previous = agent.get("discord_binding") or {}
+    if previous.get("bot_id") == bot[0]:
+        binding["discord_channel_id"] = previous.get("discord_channel_id", "")
     try:
         saved = await store.update_where(
             "agents",
@@ -2020,6 +2026,51 @@ async def bind_agent_discord(
         fail(409, "discord.bot_in_use", "this Discord bot is already bound to an agent")
     if not saved:
         fail(404, "agent.not_found", "agent not found")
+    return await discord_binding_payload(binding)
+
+
+class DiscordChannelSettings(BaseModel):
+    discord_channel_id: str
+
+
+@app.patch("/api/v1/agents/{agent_id}/discord")
+async def update_agent_discord_channel(
+    agent_id: str, body: DiscordChannelSettings, p: Principal = Depends(principal)
+):
+    agent = await owned_agent(agent_id, p)
+    binding = agent.get("discord_binding")
+    if not binding:
+        fail(409, "discord.binding_required", "connect a Discord bot first")
+    channel_id = body.discord_channel_id.strip()
+    if channel_id and not discord_snowflake(channel_id):
+        fail(400, "discord.invalid_channel", "enter a valid Discord text channel ID")
+    if channel_id != binding.get("discord_channel_id", ""):
+        if channel_id:
+            token = store.crypto.decrypt(binding["encrypted_token"].encode()).decode()
+            try:
+                problem = await verify_discord_channel(token, channel_id)
+            except (httpx.HTTPError, ValueError):
+                fail(
+                    502,
+                    "discord.validation_unavailable",
+                    "Discord could not verify the channel. Try again.",
+                )
+            if problem:
+                fail(400, "discord.channel_unavailable", problem)
+        query = {
+            "id": agent_id,
+            "user_id": p.user_id,
+            "discord_binding.revision": binding["revision"],
+        }
+        binding = {**binding, "discord_channel_id": channel_id, "revision": ident()}
+        if not await store.update_where(
+            "agents", query, {"$set": {"discord_binding": binding}}
+        ):
+            fail(
+                409,
+                "discord.binding_changed",
+                "Discord settings changed. Reload and try again.",
+            )
     return await discord_binding_payload(binding)
 
 
@@ -2578,7 +2629,10 @@ async def dispatch_agent_topic(
         agent, thread, thread["id"], delivery_id, body.text, profile_id
     ):
         await store.delete("prompt_deliveries", delivery_id)
-        await drop_topic(message, thread)
+        # The Discord thread already exists. Keep its Zidane topic so the user can
+        # send another message in that thread when the agent is back online.
+        if not (discord_binding or {}).get("parent_channel_id"):
+            await drop_topic(message, thread)
         fail(409, "agent.offline", "agent is not connected")
     await store.insert(
         "agent_events",
@@ -7144,6 +7198,13 @@ async def agent_socket(ws: WebSocket):
                             },
                         )
                         if thread:
+                            discord_activity = (
+                                {"discord.reply_activity": timestamp}
+                                if (thread.get("discord") or {}).get(
+                                    "parent_channel_id"
+                                )
+                                else {}
+                            )
                             await store.update(
                                 "threads",
                                 thread["id"],
@@ -7151,6 +7212,7 @@ async def agent_socket(ws: WebSocket):
                                     "last_activity": timestamp,
                                     "reply_count": int(thread.get("reply_count", 0))
                                     + 1,
+                                    **discord_activity,
                                 },
                             )
                     await drain_prompt_queue(agent_id)

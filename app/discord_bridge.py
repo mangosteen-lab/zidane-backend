@@ -1,9 +1,10 @@
-"""Discord DM transport and backend-managed bot connections."""
+"""Discord conversation transport and backend-managed bot connections."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
@@ -48,6 +49,28 @@ async def verify_discord_bot(token: str) -> tuple[str, str] | None:
     return user["id"], user["username"]
 
 
+async def verify_discord_channel(token: str, channel_id: str) -> str | None:
+    """Check the bot can see the channel and receive ordinary thread messages."""
+    async with httpx.AsyncClient(
+        base_url="https://discord.com/api/v10/",
+        timeout=8,
+        headers={"Authorization": f"Bot {token}"},
+    ) as client:
+        application = await client.get("oauth2/applications/@me")
+        application.raise_for_status()
+        if not application.json().get("flags", 0) & ((1 << 18) | (1 << 19)):
+            return (
+                "Enable Message Content Intent on the Discord application's Bot page."
+            )
+        channel = await client.get(f"channels/{channel_id}")
+        if channel.status_code in (403, 404):
+            return "The bot cannot see that channel. Check the channel ID and its Discord permissions."
+        channel.raise_for_status()
+        if channel.json().get("type") != discord.ChannelType.text.value:
+            return "Choose a Discord server text channel."
+    return None
+
+
 def discord_status_key(revision: str) -> str:
     return f"zidane:discord:status:{revision}"
 
@@ -79,6 +102,9 @@ class DiscordBridge(discord.Client):
         intents = discord.Intents.none()
         # Discord includes DM content without the privileged Message Content intent.
         intents.dm_messages = True
+        self.text_channel_id = int(binding.get("discord_channel_id") or 0)
+        if self.text_channel_id:
+            intents.guilds = intents.guild_messages = intents.message_content = True
         super().__init__(
             intents=intents, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -91,7 +117,7 @@ class DiscordBridge(discord.Client):
         self.revision = binding["revision"]
         self.dispatch_prompt = dispatch
         self.owns_lease = owns_lease
-        self.incoming = asyncio.Lock()
+        self.conversation_lock = asyncio.Lock()
         self.stopping = False
 
     async def serve(self) -> None:
@@ -110,11 +136,11 @@ class DiscordBridge(discord.Client):
                 outgoing.cancel()
                 await asyncio.gather(outgoing, return_exceptions=True)
                 # Drain any in-flight inbound request before the control plane shuts down.
-                async with self.incoming:
+                async with self.conversation_lock:
                     pass
 
     async def on_ready(self) -> None:
-        log.info("Discord DM bridge connected for agent %s", self.agent_id)
+        log.info("Discord bridge connected for agent %s", self.agent_id)
 
     async def active_agent(self) -> dict[str, Any] | None:
         if self.stopping or not await self.owns_lease():
@@ -134,29 +160,111 @@ class DiscordBridge(discord.Client):
         return await self.store.find_one(
             "threads",
             {
-                "agent_id": self.agent_id,
-                "user_id": agent["user_id"],
-                "room_id": None,
-                "discord.bot_id": bot_id,
-                "discord.user_id": self.discord_user_id,
+                **self.thread_scope(agent, bot_id),
+                "discord.parent_channel_id": {"$exists": False},
+                "discord.superseded": {"$ne": True},
             },
         )
+
+    def thread_scope(self, agent: dict[str, Any], bot_id: int) -> dict[str, Any]:
+        return {
+            "agent_id": self.agent_id,
+            "user_id": agent["user_id"],
+            "room_id": None,
+            "discord.bot_id": bot_id,
+            "discord.user_id": self.discord_user_id,
+        }
+
+    async def clear_current_thread(self, thread: dict[str, Any] | None) -> None:
+        if thread:
+            await self.store.update(
+                "threads", thread["id"], {"discord.superseded": True}
+            )
+
+    async def command_reply(
+        self,
+        text: str,
+        agent: dict[str, Any],
+        thread: dict[str, Any] | None,
+        binding: dict[str, int],
+    ) -> str | None:
+        command, *arguments = text.split(maxsplit=1)
+        scope = {
+            **self.thread_scope(agent, binding["bot_id"]),
+            "discord.channel_id": binding["channel_id"],
+            "discord.parent_channel_id": {"$exists": False},
+        }
+        if command.casefold() == "!new" and not arguments:
+            await self.clear_current_thread(thread)
+            return "Your next message will start a new Zidane conversation."
+        if command.casefold() == "!threads" and not arguments:
+            threads = await self.store.find_many(
+                "threads", scope, sort=[("last_activity", -1)], limit=10
+            )
+            if not threads:
+                return "Send a message to start your first Zidane conversation."
+            lines = ["Recent conversations. Use `!resume <id>` to switch."]
+            for item in threads:
+                title = discord.utils.escape_markdown(item["title"][:80])
+                current = " (current)" if thread and item["id"] == thread["id"] else ""
+                lines.append(f"`{item['id'][:8]}` {title}{current}")
+            return "\n".join(lines)
+        if command.casefold() != "!resume":
+            return None
+        target_id = arguments[0].lower() if arguments else ""
+        if not re.fullmatch(
+            r"[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", target_id
+        ):
+            return "Use `!resume <id>`. Find recent IDs with `!threads`."
+        matches = await self.store.find_many(
+            "threads", {**scope, "id": {"$regex": f"^{target_id}"}}, limit=2
+        )
+        if not matches:
+            return (
+                "I couldn't find that conversation. Use `!threads` to see recent IDs."
+            )
+        if len(matches) > 1:
+            return "That ID matches multiple conversations. Copy the full ID from Zidane web chat."
+        target = matches[0]
+        if not thread or thread["id"] != target["id"]:
+            await self.clear_current_thread(thread)
+            await self.store.update(
+                "threads", target["id"], {"discord.superseded": False}
+            )
+        title = discord.utils.escape_markdown(target["title"][:80])
+        return f"Your next message will continue **{title}**."
 
     async def on_message(self, message: discord.Message) -> None:
         bot = self.user
         if (
             bot is None
             or bot.id != self.bot_id
-            or message.channel.type != discord.ChannelType.private
             or message.author.bot
             or message.author.id != self.discord_user_id
         ):
             return
+        channel = message.channel
+        direct = channel.type == discord.ChannelType.private
+        opens_thread = (
+            self.text_channel_id
+            and channel.type == discord.ChannelType.text
+            and channel.id == self.text_channel_id
+            and any(mention.id == bot.id for mention in message.mentions)
+        )
+        follows_thread = (
+            self.text_channel_id
+            and channel.type == discord.ChannelType.public_thread
+            and channel.parent_id == self.text_channel_id
+        )
+        if not (direct or opens_thread or follows_thread):
+            return
         text = message.content.strip()
+        if opens_thread:
+            text = re.sub(rf"<@!?{bot.id}>", "", text).strip()
         if not text:
             return
 
-        async with self.incoming:
+        async with self.conversation_lock:
             if self.stopping:
                 return
             try:
@@ -171,26 +279,81 @@ class DiscordBridge(discord.Client):
                 )
                 if not claimed:
                     return
-                thread = await self.binding_thread(agent, bot.id)
                 binding = {
                     "bot_id": bot.id,
                     "user_id": message.author.id,
-                    "channel_id": message.channel.id,
+                    "channel_id": channel.id,
                 }
-                if thread and thread["discord"]["channel_id"] != message.channel.id:
-                    return
+                if direct:
+                    thread = await self.binding_thread(agent, bot.id)
+                    if thread and thread["discord"]["channel_id"] != channel.id:
+                        return
+                    if reply := await self.command_reply(text, agent, thread, binding):
+                        for chunk in discord_chunks(reply):
+                            await channel.send(chunk, suppress_embeds=True)
+                        return
+                else:
+                    binding["parent_channel_id"] = self.text_channel_id
+                    if opens_thread:
+                        # A Discord thread created from a message shares its message ID.
+                        binding["channel_id"] = message.id
+                    thread = await self.store.find_one(
+                        "threads",
+                        {
+                            **self.thread_scope(agent, bot.id),
+                            "discord.parent_channel_id": self.text_channel_id,
+                            "discord.channel_id": binding["channel_id"],
+                        },
+                    )
+                    if opens_thread:
+                        if thread:
+                            return
+                        channel = await self.open_channel_thread(message, text)
+                        if channel is None:
+                            return
+                    elif not thread:
+                        return
                 await self.dispatch_prompt(agent, thread, binding, text)
             except HTTPException as exc:
                 if exc.status_code == 409:
-                    await message.channel.send(
+                    await channel.send(
                         "The Zidane agent is offline. Try again when it reconnects."
                     )
                 else:
                     log.warning("Discord prompt rejected with HTTP %s", exc.status_code)
-                    await message.channel.send("Zidane could not accept this message.")
+                    await channel.send("Zidane could not accept this message.")
             except Exception as exc:
                 log.warning("Discord prompt failed (%s)", type(exc).__name__)
-                await message.channel.send("Zidane could not accept this message.")
+                await channel.send("Zidane could not accept this message.")
+            else:
+                # Discord can reject the reaction even though Zidane accepted the prompt.
+                try:
+                    async with asyncio.timeout(3):
+                        await message.add_reaction("👀")
+                except (discord.HTTPException, TimeoutError) as exc:
+                    log.debug("Discord acknowledgment failed (%s)", type(exc).__name__)
+
+    async def open_channel_thread(
+        self, message: discord.Message, text: str
+    ) -> discord.Thread | None:
+        title = " ".join(text.split())[:50]
+        try:
+            return await message.create_thread(name=f"Zidane · {title}")
+        except discord.Forbidden:
+            await message.channel.send(
+                "Zidane needs permission to create public threads here."
+            )
+        except discord.HTTPException as exc:
+            if exc.code != 160004:  # A thread already exists for this message.
+                raise
+            thread = await self.fetch_channel(message.id)
+            if (
+                isinstance(thread, discord.Thread)
+                and thread.owner_id == self.bot_id
+                and thread.parent_id == self.text_channel_id
+            ):
+                return thread
+        return None
 
     async def deliver_replies(self) -> None:
         # The agent can finish on any replica. Read persisted replies and checkpoint
@@ -211,8 +374,31 @@ class DiscordBridge(discord.Client):
         if not agent:
             return
         thread = await self.binding_thread(agent, bot_id)
-        if not thread:
-            return
+        threads = [thread] if thread else []
+        if self.text_channel_id:
+            threads.extend(
+                await self.store.find_many(
+                    "threads",
+                    {
+                        **self.thread_scope(agent, bot_id),
+                        "discord.parent_channel_id": self.text_channel_id,
+                        "$expr": {
+                            "$gt": [
+                                "$discord.reply_activity",
+                                {"$ifNull": ["$discord.last_reply.created", 0]},
+                            ]
+                        },
+                    },
+                )
+            )
+        for thread in threads:
+            try:
+                await self.flush_thread_replies(thread)
+            except (discord.Forbidden, discord.NotFound):
+                # An inaccessible Discord conversation must not block the others.
+                continue
+
+    async def flush_thread_replies(self, thread: dict[str, Any]) -> None:
         binding = thread["discord"]
         query = {
             "agent_id": self.agent_id,
@@ -231,8 +417,13 @@ class DiscordBridge(discord.Client):
         channel = self.get_partial_messageable(binding["channel_id"])
         for reply in replies:
             for index, chunk in enumerate(discord_chunks(reply["text"])):
-                if chunk.strip():
-                    if not await self.active_agent():
+                if not chunk.strip():
+                    continue
+                async with self.conversation_lock:
+                    if not await self.active_agent() or not await self.store.find_one(
+                        "threads",
+                        {"id": thread["id"], "discord.superseded": {"$ne": True}},
+                    ):
                         return
                     # Discord enforces uniqueness for recent bot messages with this
                     # nonce, so a quick retry can safely resend a partial response.

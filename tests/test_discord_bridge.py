@@ -23,7 +23,7 @@ def test_discord_chunks_preserve_unicode_and_the_full_reply():
     assert all(len(chunk.encode("utf-16-le")) <= 4000 for chunk in chunks)
 
 
-def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
+def test_discord_routes_dms_and_channel_threads_to_separate_conversations(
     client, monkeypatch
 ):
     headers = {
@@ -43,14 +43,21 @@ def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
     monkeypatch.setattr(
         main, "verify_discord_bot", AsyncMock(return_value=("41", "Chat bot"))
     )
+    verify_channel = AsyncMock(return_value=None)
+    monkeypatch.setattr(main, "verify_discord_channel", verify_channel)
     dm = SimpleNamespace(id=42, type=discord.ChannelType.private, send=AsyncMock())
 
-    def incoming(message_id, content, *, sender=43, bot=False, channel=dm):
+    def incoming(
+        message_id, content, *, sender=43, bot=False, channel=dm, mentioned=False
+    ):
         return SimpleNamespace(
             author=SimpleNamespace(id=sender, bot=bot),
             channel=channel,
             content=content,
             id=message_id,
+            mentions=[SimpleNamespace(id=41)] if mentioned else [],
+            create_thread=AsyncMock(),
+            add_reaction=AsyncMock(),
         )
 
     with client.websocket_connect("/ws/agent") as ws:
@@ -109,6 +116,7 @@ def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
             incoming(4, "  "),
         ):
             client.portal.call(bridge.on_message, ignored)
+            ignored.add_reaction.assert_not_awaited()
         assert client.get(stream_url, headers=headers).json()["items"] == []
         dm.send.assert_not_awaited()
         guild.send.assert_not_awaited()
@@ -116,6 +124,7 @@ def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
         first = incoming(5, "Remember my project.")
         client.portal.call(bridge.on_message, first)
         prompt = agent_receive_type(ws, "PROMPT")
+        first.add_reaction.assert_awaited_once_with("👀")
         thread_id = prompt["conversation_id"]
         assert prompt["text"] == first.content
         assert (
@@ -126,7 +135,14 @@ def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
         )
 
         client.portal.call(bridge.on_message, first)
-        client.portal.call(bridge.on_message, incoming(6, "What is my project?"))
+        first.add_reaction.assert_awaited_once_with("👀")
+        second = incoming(6, "What is my project?")
+        second.add_reaction.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "Missing permissions"
+        )
+        client.portal.call(bridge.on_message, second)
+        second.add_reaction.assert_awaited_once_with("👀")
+        dm.send.assert_not_awaited()
         follow_up = agent_receive_type(ws, "PROMPT")
         assert follow_up["conversation_id"] == thread_id
         assert follow_up["text"] == "What is my project?"
@@ -171,13 +187,150 @@ def test_discord_dm_uses_an_owned_chat_thread_and_relays_its_replies(
             "I remember.",
             "Your Discord project.",
         ]
+        dm.send.reset_mock()
+        client.portal.call(bridge.on_message, incoming(7, "!new"))
+        dm.send.assert_awaited_once_with(
+            "Your next message will start a new Zidane conversation.",
+            suppress_embeds=True,
+        )
+        assert len(client.get(stream_url, headers=headers).json()["items"]) == 2
+
+        fresh_bridge = make_bridge()
+        client.portal.call(fresh_bridge.on_message, incoming(8, "A different question"))
+        fresh = agent_receive_type(ws, "PROMPT")
+        fresh_id = fresh["conversation_id"]
+        assert fresh["text"] == "A different question"
+        assert fresh_id not in {thread_id, other["thread_id"]}
+
+        client.portal.call(fresh_bridge.on_message, incoming(9, "!threads"))
+        listing = dm.send.await_args.args[0]
+        assert f"`{thread_id[:8]}` Remember my project." in listing
+        assert f"`{fresh_id[:8]}` A different question (current)" in listing
+        assert other["thread_id"][:8] not in listing
+
+        client.portal.call(
+            fresh_bridge.on_message, incoming(10, f"!resume {other['thread_id']}")
+        )
+        assert "couldn't find" in dm.send.await_args.args[0]
+        client.portal.call(
+            fresh_bridge.on_message, incoming(11, f"!resume {thread_id[:8]}")
+        )
+        assert "Remember my project." in dm.send.await_args.args[0]
+        client.portal.call(
+            make_bridge().on_message, incoming(12, "Continue my project")
+        )
+        resumed = agent_receive_type(ws, "PROMPT")
+        assert resumed["conversation_id"] == thread_id
+        assert resumed["text"] == "Continue my project"
+
+        fresh_url = f"/api/v1/threads/{fresh_id}/messages"
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": fresh["delivery_id"],
+                "conversation_id": fresh_id,
+                "status": "completed",
+                "final_text": "Reply to the other Discord conversation",
+            }
+        )
+        for _ in range(40):
+            updated = client.get(fresh_url, headers=headers).json()
+            if updated["items"]:
+                break
+            time.sleep(0.05)
+        assert updated["items"][0]["text"] == "Reply to the other Discord conversation"
+        dm.send.reset_mock()
+        client.portal.call(fresh_bridge.flush_replies, 41)
+        dm.send.assert_not_awaited()
+
+        client.portal.call(fresh_bridge.on_message, incoming(13, f"!resume {fresh_id}"))
+        dm.send.reset_mock()
+        client.portal.call(fresh_bridge.flush_replies, 41)
+        assert dm.send.await_args.args[0] == "Reply to the other Discord conversation"
+
+        assert (
+            client.patch(
+                path, headers=headers, json={"discord_channel_id": "44"}
+            ).json()["binding"]["discord_channel_id"]
+            == "44"
+        )
+        verify_channel.assert_awaited_once_with("test.token", "44")
+        agent = client.portal.call(main.store.find_one, "agents", {"id": agent_id})
+        channel_bridge = make_bridge()
+        assert channel_bridge.intents.message_content
+        parent = SimpleNamespace(id=44, type=discord.ChannelType.text, send=AsyncMock())
+        wrong_channel = SimpleNamespace(
+            id=45, type=discord.ChannelType.text, send=AsyncMock()
+        )
+        native_thread = SimpleNamespace(
+            id=20,
+            parent_id=44,
+            type=discord.ChannelType.public_thread,
+            send=AsyncMock(),
+        )
+        ignored_messages = [
+            incoming(15, "No mention", channel=parent),
+            incoming(16, "<@41> Wrong user", sender=44, channel=parent, mentioned=True),
+            incoming(17, "<@41> Wrong channel", channel=wrong_channel, mentioned=True),
+            incoming(18, "Unlinked Discord thread", channel=native_thread),
+        ]
+        for ignored in ignored_messages:
+            client.portal.call(channel_bridge.on_message, ignored)
+            ignored.create_thread.assert_not_awaited()
+        assert len(client.get(stream_url, headers=headers).json()["items"]) == 3
+
+        mention = incoming(20, "<@41> Channel question", channel=parent, mentioned=True)
+        mention.create_thread.return_value = native_thread
+        client.portal.call(channel_bridge.on_message, mention)
+        channel_prompt = agent_receive_type(ws, "PROMPT")
+        mention.add_reaction.assert_awaited_once_with("👀")
+        assert channel_prompt["text"] == "Channel question"
+        channel_thread_id = channel_prompt["conversation_id"]
+        assert channel_thread_id not in {thread_id, fresh_id, other["thread_id"]}
+        client.portal.call(channel_bridge.on_message, mention)
+        mention.create_thread.assert_awaited_once_with(name="Zidane · Channel question")
+
+        thread_message = incoming(21, "Channel follow-up", channel=native_thread)
+        client.portal.call(channel_bridge.on_message, thread_message)
+        follow = agent_receive_type(ws, "PROMPT")
+        thread_message.add_reaction.assert_awaited_once_with("👀")
+        assert follow["conversation_id"] == channel_thread_id
+        assert follow["text"] == "Channel follow-up"
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "conversation_id": channel_thread_id,
+                "delivery_id": follow["delivery_id"],
+                "status": "completed",
+                "final_text": "Answer for the public thread",
+            }
+        )
+        channel_url = f"/api/v1/threads/{channel_thread_id}/messages"
+        for _ in range(40):
+            if (
+                client.get(channel_url, headers=headers).json()["items"][-1]["text"]
+                == "Answer for the public thread"
+            ):
+                break
+            time.sleep(0.05)
+        channel_bridge.get_partial_messageable = Mock(
+            side_effect={20: native_thread, 42: dm}.__getitem__
+        )
+        dm.send.reset_mock()
+        client.portal.call(channel_bridge.flush_replies, 41)
+        client.portal.call(channel_bridge.flush_replies, 41)
+        assert [call.args[0] for call in native_thread.send.await_args_list] == [
+            "Answer for the public thread"
+        ]
+        dm.send.assert_not_awaited()
+        parent.send.assert_not_awaited()
         assert client.delete(path, headers=headers).json() == {"binding": None}
-        client.portal.call(bridge.on_message, incoming(7, "After disconnect"))
+        client.portal.call(channel_bridge.on_message, incoming(22, "After disconnect"))
         assert (
             client.get(f"/api/v1/threads/{thread_id}/messages", headers=headers).json()[
                 "items"
             ][-1]["text"]
-            == "Your Discord project."
+            == "Continue my project"
         )
 
 
@@ -237,6 +390,7 @@ def test_web_bindings_are_per_agent_and_private_to_its_owner(client, monkeypatch
             "bot_id": "101",
             "bot_name": "First Bot",
             "discord_user_id": "104",
+            "discord_channel_id": "",
             "status": "connecting",
         }
         assert put(second, owner, "second.bot.token").status_code == 200
@@ -245,6 +399,12 @@ def test_web_bindings_are_per_agent_and_private_to_its_owner(client, monkeypatch
         assert client.get(path(first), headers=other).status_code == 404
         assert put(first, other, "third.bot.token").status_code == 404
         assert client.delete(path(first), headers=other).status_code == 404
+        assert (
+            client.patch(
+                path(first), headers=other, json={"discord_channel_id": "200"}
+            ).status_code
+            == 404
+        )
         assert put(first, owner, "invalid.bot.token").status_code == 400
         malformed = put(first, owner, "invalid bot token")
         assert malformed.status_code == 400
