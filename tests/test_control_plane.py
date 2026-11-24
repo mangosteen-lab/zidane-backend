@@ -4448,3 +4448,95 @@ def test_an_agent_reports_where_it_runs_and_the_server_says_when_it_is_behind(
         }
     assert rows["worker-current"]["update_available"] is False
     assert rows["worker-stale"]["update_available"] is True
+
+
+def test_a_removed_agent_is_disconnected_and_cannot_register_itself_back(
+    client,
+) -> None:
+    """Deleting the row alone let the running agent re-register with its key at once."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "remove@example.test", "password": "remove-password-1"},
+        ).json()["access_token"]
+    }
+
+    def new_key(name):
+        return client.post(
+            "/api/v1/agent-keys", headers=headers, json={"name": name}
+        ).json()["api_key"]
+
+    def register(ws, key, name):
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": name,
+                "version": "1.0.0",
+                "capacity": 1,
+            }
+        )
+        return agent_receive(ws)
+
+    key = new_key("removable")
+    with client.websocket_connect("/ws/agent") as ws:
+        agent_id = register(ws, key, "worker-removed")["agent_id"]
+        ws.send_json(
+            {
+                "type": "TASK_REPORT",
+                "task_id": "t",
+                "name": "Nightly",
+                "conversation_id": "cron-t-00000001",
+                "status": "success",
+                "prompt": "p",
+                "output": "o",
+            }
+        )
+        agent_receive_type(ws, "TASK_REPORT_ACK")
+
+        removed = client.delete(f"/api/v1/agents/{agent_id}", headers=headers)
+        assert removed.status_code == 200
+        # The running agent is told, so it stops instead of reconnecting forever.
+        told = agent_receive_type(ws, "ERROR")
+        assert told["code"] == "agent.removed"
+
+    assert client.get(f"/api/v1/agents/{agent_id}", headers=headers).status_code == 404
+    assert (
+        client.get(
+            "/api/v1/threads/cron-t-00000001/messages", headers=headers
+        ).status_code
+        == 404
+    )
+    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
+    assert database.messages.count_documents({"agent_id": agent_id}) == 0
+    assert database.agent_sessions.count_documents({"agent_id": agent_id}) == 0
+
+    # What the process does next: its session is gone, so it falls back to its key.
+    with client.websocket_connect("/ws/agent") as ws:
+        refused = register(ws, key, "worker-removed")
+        assert refused["type"] == "ERROR"
+        assert refused["code"] == "agent.removed"
+    assert client.get("/api/v1/agents", headers=headers).json()["items"] == []
+
+    # The key is not revoked — another agent may share it — and a new key adds it back.
+    with client.websocket_connect("/ws/agent") as ws:
+        assert register(ws, key, "worker-other")["type"] == "REGISTERED"
+    with client.websocket_connect("/ws/agent") as ws:
+        back = register(ws, new_key("again"), "worker-removed")
+        assert back["type"] == "REGISTERED"
+        assert back["agent_id"] != agent_id
+
+    # Removed while its session had already expired: the key is unknown, so the name
+    # is matched with any key made before the removal — and not with one made after.
+    with client.websocket_connect("/ws/agent") as ws:
+        stale_key = new_key("stale")
+        stale_id = register(ws, stale_key, "worker-stale")["agent_id"]
+    database.agent_sessions.delete_many({"agent_id": stale_id})
+    assert (
+        client.delete(f"/api/v1/agents/{stale_id}", headers=headers).status_code == 200
+    )
+    with client.websocket_connect("/ws/agent") as ws:
+        assert register(ws, stale_key, "worker-stale")["code"] == "agent.removed"
+    with client.websocket_connect("/ws/agent") as ws:
+        assert register(ws, new_key("fresh"), "worker-stale")["type"] == "REGISTERED"

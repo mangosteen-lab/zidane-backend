@@ -65,6 +65,11 @@ class MongoStore:
         await self.db.agents.create_index(
             [("user_id", ASCENDING), ("name", ASCENDING)], unique=True
         )
+        # An agent removed from its account, so the process still running it cannot
+        # register itself back with the key it holds (see delete_agent).
+        await self.db.removed_agents.create_index(
+            [("user_id", ASCENDING), ("name", ASCENDING)]
+        )
         await self.db.agents.create_index(
             [("discord_binding.bot_id", ASCENDING)],
             unique=True,

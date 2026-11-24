@@ -20,7 +20,7 @@ import socket
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -2278,21 +2278,94 @@ async def read_agent_icon(
 
 @app.delete("/api/v1/agents/{agent_id}")
 async def delete_agent(agent_id: str, p: Principal = Depends(principal)):
+    """Remove an agent from its account, and keep it removed.
+
+    Deleting the row is not enough on its own. The process may still be running, and it
+    holds the registration key it was installed with: its session token dies with the
+    row, so it falls back to that key and registers again — as a new agent, seconds
+    later. So the removal is recorded against the key and the name it registered with,
+    and a registration matching both is refused with `agent.removed`, which tells the
+    agent to stop trying. The key itself is left alone, since other agents may share it;
+    a new key, or another name, adds an agent back.
+
+    What was the agent's alone goes with it: its direct conversations and their
+    deliveries, events, telemetry and logs. What it said in a room stays — that history
+    belongs to the room's people.
+    """
     row = await store.find_one("agents", {"id": agent_id})
     if not row:
         fail(404, "agent.not_found", "agent not found")
     owner(row["user_id"], p)
+    sessions = await store.find_many("agent_sessions", {"agent_id": agent_id})
+    keys = sorted({s["source_key_id"] for s in sessions if s.get("source_key_id")})
+    removed_at = now()
+    # A session expires, so the key can be unknown: then the name alone is matched.
+    for key_id in keys or [None]:
+        await store.insert(
+            "removed_agents",
+            {
+                "id": ident(),
+                "user_id": row["user_id"],
+                "name": row["name"],
+                "key_id": key_id,
+                "agent_id": agent_id,
+                "hostname": row.get("hostname", ""),
+                "removed": removed_at,
+            },
+        )
+    # Told before the presence key goes, so the frame can still be routed to whichever
+    # replica holds the socket.
+    await plane.send(
+        agent_id,
+        "ERROR",
+        code="agent.removed",
+        message="this agent was removed from its account",
+    )
+    socket = plane.connections.get(agent_id)
+    if socket is not None:
+        with suppress(Exception):
+            await socket.close(code=1008, reason="agent removed")
+        await plane.unregister(agent_id, socket)
+    await store.redis.delete(plane.presence_key(agent_id))
     await store.update_where(
         "rooms",
         {"agents.agent_id": agent_id},
         {"$pull": {"agents": {"agent_id": agent_id}}},
     )
-    await store.delete_many("llm_auth_flows", {"agent_id": agent_id})
-    await store.delete_many("agent_sessions", {"agent_id": agent_id})
+    await store.delete_many("messages", {"agent_id": agent_id, "room_id": None})
+    await store.delete_many("threads", {"agent_id": agent_id, "room_id": None})
+    for collection in (
+        "prompt_deliveries",
+        "chat_deliveries",
+        "agent_events",
+        "agent_metrics",
+        "agent_logs",
+        "llm_auth_flows",
+        "agent_sessions",
+    ):
+        await store.delete_many(collection, {"agent_id": agent_id})
     await store.delete("agent_icons", agent_id)
     await store.delete("agents", agent_id)
-    plane.connections.pop(agent_id, None)
     return {"deleted": True}
+
+
+async def agent_was_removed(key: dict[str, Any], name: str) -> bool:
+    """Whether registering `name` with `key` would bring back a removed agent.
+
+    A removal made while the agent's key was unknown matches the name with any key —
+    except one created after the removal, which is exactly how a person adds it back.
+    """
+    for removal in await store.find_many(
+        "removed_agents", {"user_id": key["user_id"], "name": name}
+    ):
+        if removal.get("key_id") == key["id"]:
+            return True
+        if (
+            removal.get("key_id") is None
+            and key.get("created", 0) <= removal["removed"]
+        ):
+            return True
+    return False
 
 
 def thread_payload(row: dict[str, Any]) -> dict[str, Any]:
@@ -6977,6 +7050,19 @@ async def agent_socket(ws: WebSocket):
                             "name": message.get("name", "zidane-agent"),
                         },
                     )
+                if not existing and await agent_was_removed(
+                    auth, message.get("name", "zidane-agent")
+                ):
+                    await ws.send_json(
+                        {
+                            "type": "ERROR",
+                            "code": "agent.removed",
+                            "message": "this agent was removed from its account; "
+                            "register it with a new key to add it back",
+                        }
+                    )
+                    await ws.close(code=1008)
+                    return
                 agent_id = existing["id"] if existing else ident()
                 registered_at = now()
                 managed_info = existing.get("managed_info", {}) if existing else {}
