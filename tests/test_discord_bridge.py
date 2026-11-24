@@ -391,6 +391,7 @@ def test_web_bindings_are_per_agent_and_private_to_its_owner(client, monkeypatch
             "bot_name": "First Bot",
             "discord_user_id": "104",
             "discord_channel_id": "",
+            "mirror_web": False,
             "status": "connecting",
         }
         assert put(second, owner, "second.bot.token").status_code == 200
@@ -428,3 +429,209 @@ def test_web_bindings_are_per_agent_and_private_to_its_owner(client, monkeypatch
     finally:
         for agent, headers in ((first, owner), (second, owner), (third, other)):
             client.delete(path(agent), headers=headers)
+
+
+def test_web_chat_is_mirrored_to_the_owners_dm_when_asked(client, monkeypatch):
+    """Replies and events from web chat reach the DM once each, and can be resumed."""
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "mirror@example.test", "password": "discord-test-password"},
+        ).json()["access_token"]
+    }
+    key = client.post(
+        "/api/v1/agent-keys", headers=headers, json={"name": "mirror"}
+    ).json()["api_key"]
+    monkeypatch.setattr(
+        DiscordBridge, "user", PropertyMock(return_value=SimpleNamespace(id=61))
+    )
+    monkeypatch.setattr(DiscordBridge, "serve", idle_gateway)
+    monkeypatch.setattr(
+        main, "verify_discord_bot", AsyncMock(return_value=("61", "Mirror bot"))
+    )
+    dm = SimpleNamespace(id=62, type=discord.ChannelType.private, send=AsyncMock())
+
+    def incoming(message_id, content):
+        return SimpleNamespace(
+            author=SimpleNamespace(id=63, bot=False),
+            channel=dm,
+            content=content,
+            id=message_id,
+            mentions=[],
+            create_thread=AsyncMock(),
+            add_reaction=AsyncMock(),
+        )
+
+    def wait_for(url, predicate):
+        for _ in range(40):
+            items = client.get(url, headers=headers).json()["items"]
+            if predicate(items):
+                return items
+            time.sleep(0.05)
+        raise AssertionError(f"{url} never settled")
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "mirror-agent",
+                "version": "1.0.0",
+                "capacity": 2,
+            }
+        )
+        agent_id = agent_receive_type(ws, "REGISTERED")["agent_id"]
+        path = f"/api/v1/agents/{agent_id}/discord"
+        client.put(
+            path,
+            headers=headers,
+            json={"bot_token": "mirror.token", "discord_user_id": "63"},
+        )
+
+        def make_bridge():
+            agent = client.portal.call(main.store.find_one, "agents", {"id": agent_id})
+            bridge = DiscordBridge(
+                main.store,
+                "unused",
+                agent_id,
+                agent["user_id"],
+                agent["discord_binding"],
+                main.dispatch_discord_prompt,
+                AsyncMock(return_value=True),
+            )
+            bridge.get_partial_messageable = Mock(return_value=dm)
+            bridge.get_user = Mock(
+                return_value=SimpleNamespace(dm_channel=SimpleNamespace(id=62))
+            )
+            return bridge
+
+        # Off by default: a web reply stays in web chat.
+        assert (
+            client.get(path, headers=headers).json()["binding"]["mirror_web"] is False
+        )
+        client.post(
+            f"/api/v1/agents/{agent_id}/topics", headers=headers, json={"text": "Early"}
+        )
+        early = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": early["delivery_id"],
+                "conversation_id": early["conversation_id"],
+                "status": "completed",
+                "final_text": "Before the mirror",
+            }
+        )
+        wait_for(
+            f"/api/v1/threads/{early['conversation_id']}/messages",
+            lambda items: len(items) == 1,
+        )
+        client.portal.call(make_bridge().flush_mirror, 61)
+        dm.send.assert_not_awaited()
+
+        # Turned on, it starts from now: the reply above is history, not news.
+        turned_on = client.patch(path, headers=headers, json={"mirror_web": True})
+        assert turned_on.json()["binding"]["mirror_web"] is True
+        client.portal.call(make_bridge().flush_mirror, 61)
+        dm.send.assert_not_awaited()
+
+        topic = client.post(
+            f"/api/v1/agents/{agent_id}/topics",
+            headers=headers,
+            json={"text": "Which CVEs are open?"},
+        ).json()
+        asked = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": asked["delivery_id"],
+                "conversation_id": asked["conversation_id"],
+                "status": "completed",
+                "final_text": "Two, both upstream.",
+            }
+        )
+        wait_for(
+            f"/api/v1/threads/{topic['thread_id']}/messages",
+            lambda items: len(items) == 1,
+        )
+        run = "cron-task-9-0a1b2c3d"
+        ws.send_json(
+            {
+                "type": "TASK_REPORT",
+                "task_id": "task-9",
+                "name": "Regular fix the CVE",
+                "conversation_id": run,
+                "status": "success",
+                "duration_ms": 5_000,
+                "prompt": "Fix the CVEs.",
+                "output": "Opened two PRs.",
+            }
+        )
+        agent_receive_type(ws, "TASK_REPORT_ACK")
+
+        bridge = make_bridge()
+        client.portal.call(bridge.flush_mirror, 61)
+        sent = [call.args[0] for call in dm.send.await_args_list]
+        assert sent[0] == (
+            "**Which CVEs are open?**\nTwo, both upstream.\n"
+            f"-# Send `!resume {topic['thread_id']}` to reply here."
+        )
+        # The run's event is mirrored, and its thread's copy of the report is not.
+        assert len(sent) == 2
+        assert "“Regular fix the CVE” completed" in sent[1]
+        assert f"`!resume {run}`" in sent[1]
+        dm.send.reset_mock()
+        client.portal.call(make_bridge().flush_mirror, 61)
+        dm.send.assert_not_awaited()
+
+        # The resume hint works: a mirrored conversation becomes the DM's current one.
+        client.portal.call(bridge.on_message, incoming(70, f"!resume {run}"))
+        assert "continue **Regular fix the CVE**" in dm.send.await_args.args[0]
+        client.portal.call(bridge.on_message, incoming(71, "Did the PRs pass?"))
+        follow = agent_receive_type(ws, "PROMPT")
+        assert follow["conversation_id"] == run
+        assert follow["text"] == "Did the PRs pass?"
+
+        # Discord now carries that conversation itself, so the mirror leaves it alone —
+        # and its history is not replayed.
+        dm.send.reset_mock()
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": follow["delivery_id"],
+                "conversation_id": run,
+                "status": "completed",
+                "final_text": "Both green.",
+            }
+        )
+        wait_for(
+            f"/api/v1/threads/{run}/messages",
+            lambda items: items[-1]["text"] == "Both green.",
+        )
+        client.portal.call(bridge.flush_replies, 61)
+        client.portal.call(bridge.flush_mirror, 61)
+        assert [call.args[0] for call in dm.send.await_args_list] == ["Both green."]
+
+        # Off again, nothing more is mirrored.
+        client.patch(path, headers=headers, json={"mirror_web": False})
+        dm.send.reset_mock()
+        client.post(
+            f"/api/v1/agents/{agent_id}/topics", headers=headers, json={"text": "Late"}
+        )
+        late = agent_receive_type(ws, "PROMPT")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": late["delivery_id"],
+                "conversation_id": late["conversation_id"],
+                "status": "completed",
+                "final_text": "After the mirror",
+            }
+        )
+        wait_for(
+            f"/api/v1/threads/{late['conversation_id']}/messages",
+            lambda items: len(items) == 1,
+        )
+        client.portal.call(make_bridge().flush_mirror, 61)
+        dm.send.assert_not_awaited()

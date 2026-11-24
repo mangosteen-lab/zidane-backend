@@ -169,9 +169,26 @@ class ControlPlane:
 
     async def touch(self, agent_id: str, timestamp: float) -> bool:
         connection_id = self.connection_ids.get(agent_id)
-        raw = await self.store.redis.get(self.presence_key(agent_id))
-        if not connection_id or not raw:
+        if not connection_id:
             return False
+        key = self.presence_key(agent_id)
+        value = json.dumps(
+            {
+                "last_seen": timestamp,
+                "server": self.server_id,
+                "connection": connection_id,
+            }
+        )
+        raw = await self.store.redis.get(key)
+        if not raw:
+            # The lease lapsed while this replica still holds the agent's current
+            # socket — a stalled heartbeat, a Redis flush. Nobody newer claimed it, so
+            # claim it back rather than cutting a healthy connection and dropping the
+            # frame that noticed. NX keeps the fence: if another replica registered the
+            # agent in between, its key stands and this socket is superseded after all.
+            return bool(
+                await self.store.redis.set(key, value, ex=self.presence_ttl(), nx=True)
+            )
         try:
             presence = json.loads(raw)
         except ValueError:
@@ -226,13 +243,28 @@ class ControlPlane:
             await asyncio.sleep(interval)
             sent_at = now()
             for agent_id, ws in list(self.connections.items()):
-                if not await self.touch(agent_id, sent_at):
-                    await ws.close(code=1012, reason="connection superseded")
-                    continue
-                if sent_at - self.last_pong.get(agent_id, sent_at) > timeout:
-                    await ws.close(code=1013, reason="heartbeat timeout")
-                    continue
-                await self.send(agent_id, "PING", sent_at=sent_at)
+                # One agent's socket failing must not end the loop: it is what keeps
+                # every agent's presence alive, and once it stops each agent is cut off
+                # — its next frame dropped — ninety seconds after it registers.
+                try:
+                    await self._heartbeat(agent_id, ws, sent_at, timeout)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logging.getLogger("zidane.agent_socket").exception(
+                        "heartbeat failed for agent %s", agent_id
+                    )
+
+    async def _heartbeat(
+        self, agent_id: str, ws: WebSocket, sent_at: float, timeout: int
+    ) -> None:
+        if not await self.touch(agent_id, sent_at):
+            await ws.close(code=1012, reason="connection superseded")
+            return
+        if sent_at - self.last_pong.get(agent_id, sent_at) > timeout:
+            await ws.close(code=1013, reason="heartbeat timeout")
+            return
+        await self.send(agent_id, "PING", sent_at=sent_at)
 
     async def send(self, agent_id: str, message_type: str, **fields: Any) -> bool:
         payload = {
@@ -1947,6 +1979,7 @@ async def discord_binding_payload(binding: dict[str, Any] | None):
             "bot_name": binding["bot_name"],
             "discord_user_id": binding["discord_user_id"],
             "discord_channel_id": binding.get("discord_channel_id", ""),
+            "mirror_web": bool(binding.get("mirror_web")),
             "status": status or "connecting",
         }
     }
@@ -2016,6 +2049,10 @@ async def bind_agent_discord(
     previous = agent.get("discord_binding") or {}
     if previous.get("bot_id") == bot[0]:
         binding["discord_channel_id"] = previous.get("discord_channel_id", "")
+        if previous.get("mirror_web"):
+            # A rotated token keeps the mirror on, from now: the cursor is per binding.
+            binding["mirror_web"] = True
+            binding["mirror_cursor"] = {"created": now(), "id": ""}
     try:
         saved = await store.update_where(
             "agents",
@@ -2030,7 +2067,9 @@ async def bind_agent_discord(
 
 
 class DiscordChannelSettings(BaseModel):
-    discord_channel_id: str
+    discord_channel_id: str | None = None
+    # Post what the agent says in web chat — replies and events — to the owner's DM.
+    mirror_web: bool | None = None
 
 
 @app.patch("/api/v1/agents/{agent_id}/discord")
@@ -2041,6 +2080,35 @@ async def update_agent_discord_channel(
     binding = agent.get("discord_binding")
     if not binding:
         fail(409, "discord.binding_required", "connect a Discord bot first")
+    if body.mirror_web is not None and body.mirror_web != bool(
+        binding.get("mirror_web")
+    ):
+        # Not a new revision: the bot reads the setting on every pass, so turning the
+        # mirror on or off does not reconnect it. Turning it on starts from now — the
+        # DM is not handed the agent's whole history.
+        changes: dict[str, Any] = {"discord_binding.mirror_web": body.mirror_web}
+        if body.mirror_web:
+            changes["discord_binding.mirror_cursor"] = {"created": now(), "id": ""}
+        if not await store.update_where(
+            "agents",
+            {
+                "id": agent_id,
+                "user_id": p.user_id,
+                "discord_binding.revision": binding["revision"],
+            },
+            {"$set": changes},
+        ):
+            fail(
+                409,
+                "discord.binding_changed",
+                "Discord settings changed. Reload and try again.",
+            )
+        binding = {
+            **binding,
+            **{key.removeprefix("discord_binding."): v for key, v in changes.items()},
+        }
+    if body.discord_channel_id is None:
+        return await discord_binding_payload(binding)
     channel_id = body.discord_channel_id.strip()
     if channel_id and not discord_snowflake(channel_id):
         fail(400, "discord.invalid_channel", "enter a valid Discord text channel ID")
@@ -3169,7 +3237,7 @@ def prompt_failure_message(message: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
+async def record_task_report(agent_id: str, message: dict[str, Any]) -> bool:
     """Turn a finished scheduled run into a direct message with a resumable thread.
 
     The agent owns its schedule and the control plane stores none of it, so this is the
@@ -3184,10 +3252,10 @@ async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
     agent = await store.find_one("agents", {"id": agent_id})
     conversation = str(message.get("conversation_id", ""))[:200]
     if not agent or not conversation:
-        return
+        return False
     # Idempotent: a report redelivered after a reconnect must not open a second thread.
     if await store.find_one("threads", {"id": conversation}):
-        return
+        return True
     name = str(message.get("name") or "Scheduled task")[:120]
     failed = message.get("status") != "success"
     detail = str((message.get("error") if failed else message.get("output")) or "")
@@ -3247,22 +3315,25 @@ async def record_task_report(agent_id: str, message: dict[str, Any]) -> None:
         if not text:
             continue
         timestamp += 0.001
-        await store.insert(
-            "messages",
-            {
-                "id": ident(),
-                "agent_id": agent_id,
-                "room_id": None,
-                "thread_id": conversation,
-                "author_type": author_type,
-                "author_id": author_id,
-                "text": text,
-                "created": timestamp,
-            },
-        )
+        row = {
+            "id": ident(),
+            "agent_id": agent_id,
+            "room_id": None,
+            "thread_id": conversation,
+            "author_type": author_type,
+            "author_id": author_id,
+            "text": text,
+            "created": timestamp,
+        }
+        if author_type == "agent":
+            # The same report the stream message announces. A mirror (Discord) that
+            # relays both would say it twice; this tells it which one is the copy.
+            row["echo_of"] = parent_id
+        await store.insert("messages", row)
     # A cron thread is a thread like any other: it counts against the agent's live
     # threads and is compacted in its turn, which is what bounds the workspaces it keeps.
     await sweep_threads(agent)
+    return True
 
 
 @app.post("/api/v1/agents/{agent_id}/prompts", status_code=202)
@@ -7328,7 +7399,14 @@ async def agent_socket(ws: WebSocket):
                         "agents", agent_id, {"applied": message.get("revision", "")}
                     )
                 if kind == "TASK_REPORT":
-                    await record_task_report(agent_id, message)
+                    # Acknowledged once the thread exists, so the agent keeps the report
+                    # until then: a frame that reached a dying socket is sent again.
+                    if await record_task_report(agent_id, message):
+                        await plane.send(
+                            agent_id,
+                            "TASK_REPORT_ACK",
+                            conversation_id=message.get("conversation_id", ""),
+                        )
                 if kind == "CONNECTOR_STATUS":
                     await record_connector_status(agent_id, message)
                 if kind == "THREAD_COMPACTED":

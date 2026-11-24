@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 from pymongo import MongoClient
+from redis import Redis
 
 from app import main
 from app.main import ControlPlane
@@ -2352,6 +2353,43 @@ def test_publishing_an_agent_skill_creates_or_updates_the_account_copy(client) -
         assert refused.json()["detail"]["error"]["code"] == "skill.duplicate_name"
 
 
+class BrokenWebSocket(FakeWebSocket):
+    async def send_json(self, message: dict) -> None:
+        raise ValueError("a socket failing in a way send() does not expect")
+
+
+async def assert_heartbeats_survive_a_failing_socket() -> None:
+    persistence = MongoStore()
+    await persistence.start()
+    plane = ControlPlane(persistence)
+    broken, healthy = BrokenWebSocket(), FakeWebSocket()
+    try:
+        await plane.register("broken-agent", broken, time.time())  # type: ignore[arg-type]
+        await plane.register("healthy-agent", healthy, time.time())  # type: ignore[arg-type]
+        await plane.start()
+        for _ in range(2):
+            ping = await asyncio.wait_for(healthy.messages.get(), 5)
+            assert ping["type"] == "PING"
+        assert not plane.heartbeat_task.done()
+        assert await persistence.redis.get(plane.presence_key("healthy-agent"))
+    finally:
+        await plane.unregister("broken-agent", broken)  # type: ignore[arg-type]
+        await plane.unregister("healthy-agent", healthy)  # type: ignore[arg-type]
+        await plane.stop()
+        await persistence.close()
+
+
+def test_one_failing_socket_does_not_stop_every_agents_heartbeat(monkeypatch) -> None:
+    """The loop that renews every agent's presence must outlive any one of them.
+
+    It once had no exception guard: one error ended it for good, and from then on every
+    agent's lease lapsed ninety seconds after registering, so its next frame was dropped
+    with the connection — a scheduled run's report among them.
+    """
+    monkeypatch.setenv("ZIDANE_HEARTBEAT_INTERVAL_SECONDS", "2")
+    asyncio.run(assert_heartbeats_survive_a_failing_socket())
+
+
 def test_scheduled_run_reports_itself_as_a_resumable_thread(client) -> None:
     """A finished cron run becomes a direct message, a thread, and a session to resume."""
     headers = {
@@ -2377,6 +2415,12 @@ def test_scheduled_run_reports_itself_as_a_resumable_thread(client) -> None:
             }
         )
         agent_id = agent_receive(ws)["agent_id"]
+
+        # The incident this pins: the presence lease lapsed under a healthy socket (a
+        # stalled heartbeat loop), and the next frame — this report — was dropped with
+        # the connection. The replica still holds the socket, so it reclaims the lease.
+        presence = Redis.from_url(os.environ["ZIDANE_REDIS_URL"], decode_responses=True)
+        presence.delete(f"zidane:agent:online:{agent_id}")
 
         conversation = "cron-task-1-9fdf94c3"
         ws.send_json(
@@ -2413,6 +2457,11 @@ def test_scheduled_run_reports_itself_as_a_resumable_thread(client) -> None:
         assert "Nightly CVE sweep" in stream[0]["text"]
         assert "completed in 1m 9s" in stream[0]["text"]
         assert "Swept 3 advisories" in stream[0]["text"]
+        # Acknowledged once recorded, which is what lets the agent stop re-sending it.
+        assert (
+            agent_receive_type(ws, "TASK_REPORT_ACK")["conversation_id"] == conversation
+        )
+        assert presence.get(f"zidane:agent:online:{agent_id}")
 
         # The thread hanging off it holds the run's two turns, in order.
         thread = stream[0]["thread"]
@@ -2450,6 +2499,10 @@ def test_scheduled_run_reports_itself_as_a_resumable_thread(client) -> None:
                 "prompt": "again",
                 "output": "again",
             }
+        )
+        # Already recorded is still recorded: it is acknowledged again, not ignored.
+        assert (
+            agent_receive_type(ws, "TASK_REPORT_ACK")["conversation_id"] == conversation
         )
         # A failure reports itself too, with its error as the report.
         ws.send_json(

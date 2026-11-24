@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
@@ -88,6 +89,29 @@ def discord_chunks(text: str) -> Iterator[str]:
         yield text[start:]
 
 
+MIRROR_RESUMABLE = re.compile(
+    r"[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|cron-[a-z0-9-]{8,200}"
+)
+
+
+def mirror_text(
+    message: dict[str, Any], title: str | None, resume_id: str | None
+) -> str:
+    """How something the agent said in web chat reads in the owner's Discord DM.
+
+    The conversation is named first, because a DM is one stream and the web is many:
+    without it two conversations interleave into one unreadable transcript. The resume
+    hint is the way back into that conversation from Discord.
+    """
+    parts = []
+    if title:
+        parts.append(f"**{discord.utils.escape_markdown(title[:80])}**")
+    parts.append(message.get("text") or "")
+    if resume_id:
+        parts.append(f"-# Send `!resume {resume_id}` to reply here.")
+    return "\n".join(parts)
+
+
 class DiscordBridge(discord.Client):
     def __init__(
         self,
@@ -119,6 +143,7 @@ class DiscordBridge(discord.Client):
         self.owns_lease = owns_lease
         self.conversation_lock = asyncio.Lock()
         self.stopping = False
+        self.direct_channel_id: int | None = None
 
     async def serve(self) -> None:
         async with self:
@@ -211,14 +236,30 @@ class DiscordBridge(discord.Client):
             return "\n".join(lines)
         if command.casefold() != "!resume":
             return None
-        target_id = arguments[0].lower() if arguments else ""
-        if not re.fullmatch(
-            r"[a-f0-9]{8}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", target_id
-        ):
+        target_id = arguments[0].strip().lower() if arguments else ""
+        if not MIRROR_RESUMABLE.fullmatch(target_id):
             return "Use `!resume <id>`. Find recent IDs with `!threads`."
         matches = await self.store.find_many(
-            "threads", {**scope, "id": {"$regex": f"^{target_id}"}}, limit=2
+            "threads", {**scope, "id": {"$regex": f"^{re.escape(target_id)}"}}, limit=2
         )
+        if not matches and (agent.get("discord_binding") or {}).get("mirror_web"):
+            # A conversation mirrored here from web chat — a scheduled run's report, a
+            # topic started in the browser — names its id so it can be picked up here.
+            matches = await self.store.find_many(
+                "threads",
+                {
+                    "agent_id": self.agent_id,
+                    "user_id": agent["user_id"],
+                    "room_id": None,
+                    "discord": {"$exists": False},
+                    "id": {"$regex": f"^{re.escape(target_id)}"},
+                },
+                limit=2,
+            )
+            if len(matches) == 1:
+                await self.adopt_web_thread(matches[0], thread, binding)
+                title = discord.utils.escape_markdown(matches[0]["title"][:80])
+                return f"Your next message will continue **{title}**."
         if not matches:
             return (
                 "I couldn't find that conversation. Use `!threads` to see recent IDs."
@@ -333,6 +374,136 @@ class DiscordBridge(discord.Client):
                 except (discord.HTTPException, TimeoutError) as exc:
                     log.debug("Discord acknowledgment failed (%s)", type(exc).__name__)
 
+    async def adopt_web_thread(
+        self,
+        target: dict[str, Any],
+        current: dict[str, Any] | None,
+        binding: dict[str, int],
+    ) -> None:
+        """Make a web conversation the DM's current one.
+
+        Its reply cursor starts at the newest thing the agent already said there: that
+        was mirrored when it was said, and sending the history again would repeat it.
+        """
+        newest = await self.store.find_many(
+            "messages",
+            {
+                "agent_id": self.agent_id,
+                "thread_id": target["id"],
+                "author_type": "agent",
+                "author_id": self.agent_id,
+            },
+            sort=[("created", -1), ("_id", -1)],
+            limit=1,
+        )
+        adopted: dict[str, Any] = {**binding, "superseded": False}
+        if newest:
+            adopted["last_reply"] = {
+                "created": newest[0]["created"],
+                "id": newest[0]["id"],
+            }
+        await self.clear_current_thread(current)
+        await self.store.update("threads", target["id"], {"discord": adopted})
+
+    async def direct_channel(self, agent: dict[str, Any], bot_id: int):
+        if self.direct_channel_id is None:
+            known = await self.store.find_many(
+                "threads",
+                {
+                    **self.thread_scope(agent, bot_id),
+                    "discord.parent_channel_id": {"$exists": False},
+                },
+                sort=[("last_activity", -1)],
+                limit=1,
+            )
+            if known:
+                self.direct_channel_id = int(known[0]["discord"]["channel_id"])
+            else:
+                user = self.get_user(self.discord_user_id) or await self.fetch_user(
+                    self.discord_user_id
+                )
+                self.direct_channel_id = (user.dm_channel or await user.create_dm()).id
+        return self.get_partial_messageable(self.direct_channel_id)
+
+    async def flush_mirror(self, bot_id: int) -> None:
+        """Post what the agent says in web chat to the owner's DM, when asked to.
+
+        Everything the agent wrote on its own stream and in its direct conversations —
+        replies, and the events the control plane writes for it (a scheduled run's
+        report, a connector going down, a refused reply). Rooms are left out: they are
+        shared, and this DM is one person's. So is anything Discord already carries: the
+        DM's current conversation and every channel thread are delivered by
+        `flush_replies`, and mirroring them would say everything twice.
+        """
+        agent = await self.active_agent()
+        if not agent:
+            return
+        settings = agent.get("discord_binding") or {}
+        if not settings.get("mirror_web"):
+            return
+        cursor = settings.get("mirror_cursor")
+        if not cursor:
+            # Mirroring starts now, never with the backlog.
+            await self.save_mirror_cursor({"created": time.time(), "id": ""})
+            return
+        query: dict[str, Any] = {
+            "agent_id": self.agent_id,
+            "room_id": None,
+            "author_type": "agent",
+            "author_id": self.agent_id,
+            "echo_of": {"$exists": False},
+            "$or": [
+                {"created": {"$gt": cursor["created"]}},
+                {"created": cursor["created"], "_id": {"$gt": cursor["id"]}},
+            ],
+        }
+        messages = await self.store.find_many(
+            "messages", query, sort=[("created", 1), ("_id", 1)], limit=25
+        )
+        if not messages:
+            return
+        channel = await self.direct_channel(agent, bot_id)
+        for message in messages:
+            title = resume_id = None
+            carried_by_discord = False
+            if message.get("thread_id"):
+                thread = await self.store.find_one(
+                    "threads", {"id": message["thread_id"]}
+                )
+                carried = (thread or {}).get("discord")
+                carried_by_discord = bool(carried) and bool(
+                    carried.get("parent_channel_id") or not carried.get("superseded")
+                )
+                if thread:
+                    title, resume_id = thread["title"], thread["id"]
+            else:
+                # A main-stream event that opened a thread — a scheduled run — names it.
+                opened = await self.store.find_one(
+                    "threads", {"parent_message_id": message["id"]}
+                )
+                if opened and not opened.get("discord"):
+                    resume_id = opened["id"]
+            if not carried_by_discord:
+                text = mirror_text(message, title, resume_id)
+                for index, chunk in enumerate(discord_chunks(text)):
+                    if not chunk.strip():
+                        continue
+                    async with self.conversation_lock:
+                        if not await self.active_agent():
+                            return
+                        nonce = message["id"].replace("-", "")[:21] + f"{index:04x}"
+                        await channel.send(chunk, nonce=nonce, suppress_embeds=True)
+            await self.save_mirror_cursor(
+                {"created": message["created"], "id": message["id"]}
+            )
+
+    async def save_mirror_cursor(self, cursor: dict[str, Any]) -> None:
+        await self.store.update_where(
+            "agents",
+            {"id": self.agent_id, "discord_binding.revision": self.revision},
+            {"$set": {"discord_binding.mirror_cursor": cursor}},
+        )
+
     async def open_channel_thread(
         self, message: discord.Message, text: str
     ) -> discord.Thread | None:
@@ -363,6 +534,7 @@ class DiscordBridge(discord.Client):
                 bot = self.user
                 if bot and bot.id == self.bot_id and self.is_ready():
                     await self.flush_replies(bot.id)
+                    await self.flush_mirror(bot.id)
             except Exception as exc:
                 log.warning("Discord reply delivery failed (%s)", type(exc).__name__)
                 await asyncio.sleep(15)

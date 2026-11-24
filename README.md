@@ -77,6 +77,16 @@ agent as its Zidane owner, so use your own Discord user ID.
    resume an older Discord conversation using its full thread ID from the web chat URL.
 5. Repeat with a second Discord application to connect your next agent.
 
+### Mirror web chat to your DM
+
+Turn on **Also post web chat to my Discord DM** in the agent's Discord settings to
+receive what the agent says in Zidane web chat as DMs too: replies in conversations
+started in the browser, scheduled-run reports, connector alerts and refused replies.
+Each one names its conversation and ends with `!resume <id>`; send that to continue the
+conversation from Discord. Mirroring starts when you turn it on and does not replay
+history. Room messages are not mirrored, and conversations Discord already carries are
+not posted twice.
+
 ### Chat in a Discord channel
 
 1. On the Discord application's **Bot** page, enable **Message Content Intent** so
