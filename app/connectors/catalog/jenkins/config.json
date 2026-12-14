@@ -1,0 +1,62 @@
+{
+  "template": "jenkins",
+  "version": "2026.12",
+  "title": "Jenkins",
+  "description": "Read jobs, builds, console logs and test results on a Jenkins controller, and trigger builds — with an account's API token over HTTP basic auth.",
+  "category": "Development",
+  "recommended": false,
+  "inputs": [
+    {
+      "key": "JENKINS_URL",
+      "label": "Jenkins URL",
+      "required": true,
+      "example": "https://jenkins.example.com",
+      "pattern": "^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$",
+      "help": "The controller's base URL with no trailing slash — the connector adds /api/json itself. Include the prefix if Jenkins is served under one, such as https://ci.example.com/jenkins. http:// is accepted because an internal controller often has no TLS, but prefer https: basic auth sends the token on every single request, and on plain http anything on the network path can read it."
+    },
+    {
+      "key": "JENKINS_USER",
+      "label": "Username",
+      "required": true,
+      "example": "jdoe",
+      "pattern": "^[^\\s:/]+$",
+      "help": "The Jenkins login the token belongs to — the user id shown under People, not the display name. Agents act as this person, and their job permissions are the ceiling on what an agent can read or build."
+    },
+    {
+      "key": "JENKINS_TOKEN",
+      "label": "API token",
+      "secret": true,
+      "required": true,
+      "help": "Jenkins \u2192 your name (top right) \u2192 Configure \u2192 API Token \u2192 Add new Token \u2192 Generate. Copy it immediately; it is shown once. This is the API token, not the account password \u2014 a token can be revoked on its own, and on an instance using SSO or LDAP the password will not authenticate against the API at all."
+    }
+  ],
+  "verify": {
+    "http": {
+      "method": "GET",
+      "url": "${JENKINS_URL}/api/json?tree=mode",
+      "auth": {
+        "type": "basic",
+        "username": "${JENKINS_USER}",
+        "password": "${JENKINS_TOKEN}"
+      },
+      "headers": {
+        "Accept": "application/json"
+      },
+      "expect_status": 200,
+      "timeout_seconds": 20
+    },
+    "interval_minutes": 360
+  },
+  "expires": {
+    "source": "static",
+    "ask": true,
+    "warn_days": 7,
+    "help": "Optional. A Jenkins API token does not expire on its own, so leave this empty unless your organization rotates them on a schedule \u2014 then put the next rotation date here."
+  },
+  "requires": {
+    "commands": [
+      "curl",
+      "jq"
+    ]
+  }
+}

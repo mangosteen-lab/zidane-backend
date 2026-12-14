@@ -3206,7 +3206,7 @@ def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> N
 
     catalog = client.get("/api/v1/connector-catalog", headers=headers).json()["items"]
     names = {item["template"] for item in catalog}
-    assert {"github", "gitlab", "jira", "confluence", "http-bearer"} <= names
+    assert {"github", "gitlab", "jenkins", "jira", "confluence", "http-bearer"} <= names
     # Every shipped template declares where the picker files it, so a new one needs no
     # console change to land in the right section.
     for item in catalog:
@@ -3236,6 +3236,18 @@ def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> N
     assert not {declared["key"] for declared in github["inputs"]} & {
         declared["key"] for declared in gitlab["inputs"]
     }
+    # Jenkins is a username and that user's API token over basic auth — three fields,
+    # none of them optional, and a value namespace nothing else in the catalog claims.
+    jenkins = next(item for item in catalog if item["template"] == "jenkins")
+    assert jenkins["category"] == "Development"
+    assert jenkins["verify_kind"] == "http"
+    assert {declared["key"] for declared in jenkins["inputs"]} == {
+        "JENKINS_URL",
+        "JENKINS_USER",
+        "JENKINS_TOKEN",
+    }
+    assert all(declared.get("required") for declared in jenkins["inputs"])
+    assert [d["key"] for d in jenkins["inputs"] if d.get("secret")] == ["JENKINS_TOKEN"]
     jira = next(item for item in catalog if item["template"] == "jira")
     assert jira["verify_kind"] == "http"
     # The form is drawn from the template's declared inputs.
@@ -3327,6 +3339,83 @@ def test_a_catalog_template_is_copied_into_the_account_never_linked(client) -> N
         ).status_code
         == 200
     )
+
+
+def test_the_jenkins_template_is_filled_in_from_three_fields(client) -> None:
+    """A controller URL, a user id, and that user's API token — nothing else.
+
+    The URL is the one field a person gets wrong, because every Jenkins link they have
+    ends in a slash and the probe appends its own path. The pattern refuses it in the
+    field they are looking at rather than producing a connector whose health check 404s
+    on `//api/json` forever.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "jenkins@example.test", "password": "jenkins-pass-1"},
+        ).json()["access_token"]
+    }
+    values = {
+        "JENKINS_URL": "https://jenkins.example.com",
+        "JENKINS_USER": "jdoe",
+        "JENKINS_TOKEN": "11abcdef0123456789abcdef0123456789",
+    }
+
+    trailing = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jenkins",
+            "values": {**values, "JENKINS_URL": values["JENKINS_URL"] + "/"},
+        },
+    )
+    assert trailing.status_code == 400
+    assert trailing.json()["detail"]["error"]["code"] == "connector.invalid_value"
+    assert "Jenkins URL" in trailing.json()["detail"]["error"]["message"]
+
+    # A context path is part of the URL, because a controller behind one answers
+    # nowhere else and the template has no second field for it.
+    prefixed = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={
+            "template": "jenkins",
+            "name": "ci",
+            "values": {**values, "JENKINS_URL": "http://ci.internal:8080/jenkins"},
+        },
+    )
+    assert prefixed.status_code == 201, prefixed.text
+    assert (
+        prefixed.json()["normal_values"]["JENKINS_URL"]
+        == "http://ci.internal:8080/jenkins"
+    )
+
+    created = client.post(
+        "/api/v1/connectors/from-template",
+        headers=headers,
+        json={"template": "jenkins", "values": values},
+    )
+    assert created.status_code == 201, created.text
+    row = created.json()
+    # The username is an ordinary value; only the token is a secret, and it never comes
+    # back to the browser.
+    assert row["normal_values"] == {
+        "JENKINS_URL": "https://jenkins.example.com",
+        "JENKINS_USER": "jdoe",
+    }
+    assert row["secret_values"] == [{"key": "JENKINS_TOKEN", "configured": True}]
+    assert values["JENKINS_TOKEN"] not in created.text
+    # Basic auth with the token as the password, and a probe small enough that a
+    # controller with a thousand jobs does not answer it with megabytes.
+    assert row["verify"]["http"]["url"] == "${JENKINS_URL}/api/json?tree=mode"
+    assert row["verify"]["http"]["auth"] == {
+        "type": "basic",
+        "username": "${JENKINS_USER}",
+        "password": "${JENKINS_TOKEN}",
+    }
+    # Nothing expires on its own, so the field is offered and left empty.
+    assert not (row["expires"] or {}).get("at")
 
 
 def test_account_connectors_sync_to_the_agents_that_may_see_them(client) -> None:
