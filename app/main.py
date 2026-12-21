@@ -1707,7 +1707,7 @@ async def online_agent_ids(agent_ids: list[str]) -> set[str]:
 # who publishes an agent release is the one who knows, and they set it here when they
 # deploy. Empty turns the whole thing off — an unset value must not read as "everything
 # is out of date", and a wrong nag is worse than no nag.
-LATEST_AGENT_VERSION = os.getenv("ZIDANE_AGENT_LATEST_VERSION", "1.6.0").strip()
+LATEST_AGENT_VERSION = os.getenv("ZIDANE_AGENT_LATEST_VERSION", "1.7.0").strip()
 
 
 def version_parts(value: Any) -> tuple[tuple[int, ...], int] | None:
