@@ -1783,6 +1783,10 @@ async def agent_payload(
     # itself: the comparison is made here, once, rather than in every view that shows it.
     data["latest_version"] = LATEST_AGENT_VERSION or None
     data["update_available"] = agent_update_available(data["agent_version"])
+    # What the model provider said the last time this agent tried, while that is still
+    # evidence about now. Small enough for the fleet list, which is where an agent that
+    # cannot answer most needs to stop looking like one that can.
+    data["llm_block"] = active_model_block(data)
     return data
 
 
@@ -3279,6 +3283,71 @@ PROMPT_FAILURES = {
         "",
     ),
 }
+
+
+# How long a refusal with no stated wait is still worth showing. A provider that
+# refused an hour ago is news; one that refused last month is a stale accusation, and
+# the agent may simply not have been asked anything since.
+MODEL_BLOCK_TTL_SECONDS = 7 * 24 * 60 * 60
+
+# The refusals that say something about the agent rather than about one prompt. An
+# `error` is not here: a model that failed on one question is not a model that cannot
+# answer, and a badge for it would be on permanently.
+MODEL_BLOCK_REASONS = {"rate_limit", "quota", "overloaded", "auth"}
+
+
+def model_block(message: dict[str, Any]) -> dict[str, Any] | None:
+    """What the provider's refusal says about the agent, or nothing when it says nothing.
+
+    A failed prompt is already recorded in the conversation that asked, which answers
+    "why did it not reply?" for somebody reading that thread. It does not answer "can
+    this agent work at all?", which is the question every other view of an agent is
+    implicitly making a claim about — the rail, the chat header, the fleet table all
+    said a rate-limited agent was simply Online.
+
+    So the last refusal is kept on the agent. It is a fact with a timestamp, not a
+    diagnosis: the control plane never asks a provider anything, so the only thing it
+    can honestly say is what happened the last time this agent tried.
+    """
+    if str(message.get("status", "")) != "error":
+        return None
+    reason = str(message.get("reason") or "error")
+    if reason not in MODEL_BLOCK_REASONS:
+        return None
+    wait = safe_nonnegative_int(message.get("retry_after_seconds"))
+    timestamp = now()
+    return {
+        "reason": reason,
+        "since": timestamp,
+        # When the provider named a wait, the badge can count down to it and clear
+        # itself. Without one there is no end to promise, and inventing one would have
+        # the console announce a recovery that never happened.
+        "until": timestamp + wait * 1000 if wait else None,
+        "detail": str(message.get("error", "")).strip()[:PROMPT_FAILURE_LIMIT],
+    }
+
+
+def active_model_block(row: dict[str, Any]) -> dict[str, Any] | None:
+    """The stored refusal, once it is still worth repeating.
+
+    Two ways it stops being worth repeating: the wait the provider asked for has
+    passed, or nothing has been attempted for long enough that the refusal is no
+    longer evidence about now. Both are decided here rather than in the console, so a
+    browser with a wrong clock cannot invent a state the server never reported.
+    """
+    block = row.get("llm_block")
+    if not isinstance(block, dict) or block.get("reason") not in MODEL_BLOCK_REASONS:
+        return None
+    timestamp = now()
+    until = block.get("until")
+    if isinstance(until, int) and until <= timestamp:
+        return None
+    if (
+        timestamp - safe_nonnegative_int(block.get("since"))
+        > MODEL_BLOCK_TTL_SECONDS * 1000
+    ):
+        return None
+    return block
 
 
 def prompt_failure_message(message: dict[str, Any]) -> dict[str, Any] | None:
@@ -7274,6 +7343,13 @@ async def agent_socket(ws: WebSocket):
                         await mark_agent_provider_authenticated(
                             agent_id, flow["provider"], auth_method, source
                         )
+                        # A credential refused is the one refusal a person can end
+                        # without the agent being asked anything, and signing in again
+                        # is exactly what its badge told them to do. Leaving the badge
+                        # up until the next prompt would make the fix look ignored.
+                        current = await store.find_one("agents", {"id": agent_id})
+                        if (current or {}).get("llm_block", {}).get("reason") == "auth":
+                            await store.update("agents", agent_id, {"llm_block": None})
                 continue
             if kind in {
                 "PROMPT_EVENT",
@@ -7338,6 +7414,12 @@ async def agent_socket(ws: WebSocket):
                     # "why has it not said anything?" is in the conversation that asked
                     # rather than only in the agent's log.
                     failure = prompt_failure_message(message)
+                    # What the attempt says about the agent, beyond this conversation.
+                    # A completed prompt is the only proof the provider is serving it
+                    # again, so it is what clears a standing refusal — including one
+                    # with no stated wait, which nothing else would ever end.
+                    if (block := model_block(message)) is not None:
+                        await store.update("agents", agent_id, {"llm_block": block})
                     recorded = {"text": final} if final else failure
                     if direct and recorded:
                         timestamp = now()
@@ -7376,6 +7458,14 @@ async def agent_socket(ws: WebSocket):
                     current_agent = await store.find_one("agents", {"id": agent_id})
                     if current_agent:
                         await sweep_threads(current_agent)
+                        # A completed prompt is the only proof the provider is serving
+                        # this agent again, and the only thing that ends a refusal with
+                        # no stated wait. Written off the row this already read, so a
+                        # healthy agent pays nothing for the state it is not in.
+                        if str(
+                            message.get("status", "")
+                        ) == "completed" and current_agent.get("llm_block"):
+                            await store.update("agents", agent_id, {"llm_block": None})
                     delivery = await store.find_one(
                         "chat_deliveries",
                         {"id": message.get("delivery_id", "")},

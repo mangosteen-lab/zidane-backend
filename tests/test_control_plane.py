@@ -4468,6 +4468,132 @@ def test_a_prompt_the_provider_refused_is_reported_in_the_conversation(client) -
         assert kinds.count("prompt_failed") == 1
 
 
+def test_a_provider_refusal_is_a_fact_about_the_agent_not_only_the_thread(
+    client,
+) -> None:
+    """The conversation says why there was no reply; every other view says Online.
+
+    A rate-limited agent looked identical to a working one in the rail, the chat
+    header and the fleet table — the places somebody is about to ask it something. The
+    last refusal is kept on the agent so those views can stop claiming otherwise, and
+    a completed prompt is what takes it back down.
+    """
+    headers = {
+        "Authorization": "Bearer "
+        + client.post(
+            "/api/v1/auth/signup",
+            json={"email": "blocked@example.test", "password": "blocked-pass-1"},
+        ).json()["access_token"]
+    }
+    key = client.post("/api/v1/agent-keys", headers=headers, json={"name": "k"}).json()[
+        "api_key"
+    ]
+
+    def agent_row() -> dict:
+        return client.get("/api/v1/agents", headers=headers).json()["items"][0]
+
+    with client.websocket_connect("/ws/agent") as ws:
+        ws.send_json(
+            {
+                "type": "REGISTER",
+                "api_key": key,
+                "name": "worker-blocked",
+                "version": "1.0.0",
+                "capacity": 1,
+                "capabilities": {},
+            }
+        )
+        agent_receive(ws)
+        agent_id = agent_row()["agent_id"]
+        assert agent_row()["llm_block"] is None
+
+        def ask(text: str) -> dict:
+            topic = client.post(
+                f"/api/v1/agents/{agent_id}/topics",
+                headers=headers,
+                json={"text": text},
+            ).json()
+            return {**agent_receive_type(ws, "PROMPT"), "thread_id": topic["thread_id"]}
+
+        # Out of quota: no wait to count down to, because waiting is not the answer.
+        prompt = ask("run the report")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": prompt["thread_id"],
+                "status": "error",
+                "reason": "quota",
+                "error": "402 insufficient_quota",
+            }
+        )
+        block = {}
+        for _ in range(40):
+            block = agent_row()["llm_block"] or {}
+            if block:
+                break
+            time.sleep(0.05)
+        assert block["reason"] == "quota"
+        assert block["until"] is None
+        assert "insufficient_quota" in block["detail"]
+        assert block["since"] > 0
+
+        # A rate limit with a stated wait carries the moment it lapses, so the console
+        # can count down and the server can stop reporting it on its own.
+        prompt = ask("try again")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": prompt["thread_id"],
+                "status": "error",
+                "reason": "rate_limit",
+                "error": "429 slow down",
+                "retry_after_seconds": 900,
+            }
+        )
+        for _ in range(40):
+            block = agent_row()["llm_block"] or {}
+            if block.get("reason") == "rate_limit":
+                break
+            time.sleep(0.05)
+        assert block["reason"] == "rate_limit"
+        assert block["until"] > block["since"]
+
+        # One prompt that failed for its own reasons is not a model that cannot answer,
+        # so a plain error neither raises a refusal nor clears the standing one.
+        prompt = ask("and again")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": prompt["thread_id"],
+                "status": "error",
+                "reason": "error",
+                "error": "the tool exploded",
+            }
+        )
+        time.sleep(0.3)
+        assert (agent_row()["llm_block"] or {})["reason"] == "rate_limit"
+
+        # Being served again is the only proof, and it is what ends it.
+        prompt = ask("one more")
+        ws.send_json(
+            {
+                "type": "PROMPT_DONE",
+                "delivery_id": prompt["delivery_id"],
+                "conversation_id": prompt["thread_id"],
+                "status": "completed",
+                "final_text": "done",
+            }
+        )
+        for _ in range(40):
+            if agent_row()["llm_block"] is None:
+                break
+            time.sleep(0.05)
+        assert agent_row()["llm_block"] is None
+
+
 def test_an_agent_reports_where_it_runs_and_the_server_says_when_it_is_behind(
     client,
 ) -> None:
