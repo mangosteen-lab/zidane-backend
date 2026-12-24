@@ -1107,7 +1107,7 @@ def test_mongo_persistence_and_agent_websocket(client) -> None:
 
     asyncio.run(assert_cross_replica_routing())
 
-    database = MongoClient("mongodb://127.0.0.1:17017")[TEST_DATABASE]
+    database = MongoClient(os.environ["ZIDANE_MONGO_URI"])[TEST_DATABASE]
     assert database.users.count_documents({}) == 2
     assert database.rooms.count_documents({"is_default": True}) == 2
     assert database.tokens.find_one({"_id": token}) is None
