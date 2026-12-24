@@ -1506,7 +1506,7 @@ def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
         # raw_path, not path: the project id is URL-encoded and `path` decodes it.
         route = request.url.raw_path.decode().split("?")[0]
         seen.append(route)
-        project = "/api/v4/projects/qhu%2Fmstr-dev-skills"
+        project = "/api/v4/projects/acme%2Fmstr-dev-skills"
         if route == project:
             return httpx.Response(200, json={"default_branch": "master"})
         if route == f"{project}/repository/branches":
@@ -1531,7 +1531,7 @@ def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
         "/api/v1/skill-repository",
         headers=headers,
         json={
-            "url": "http://tec-l-1203160.labs.microstrategy.com/qhu/mstr-dev-skills",
+            "url": "http://git.example.com/acme/mstr-dev-skills",
             "visibility": "public",
         },
     )
@@ -1543,7 +1543,7 @@ def test_gitlab_uses_its_own_api_paths(client, monkeypatch) -> None:
     assert listed.status_code == 200
     assert listed.json() == {"default_branch": "master", "branches": ["dev", "master"]}
     # The bug this covers: /projects/:id/branches is not a GitLab endpoint.
-    assert "/api/v4/projects/qhu%2Fmstr-dev-skills/branches" not in seen
+    assert "/api/v4/projects/acme%2Fmstr-dev-skills/branches" not in seen
 
 
 def test_a_room_reports_the_agents_it_is_waiting_on(client) -> None:
@@ -3716,13 +3716,11 @@ def test_a_template_with_a_name_token_can_be_added_more_than_once(client) -> Non
         assert response.status_code == 201, response.text
         return response.json()
 
-    labs = add("labs", "tec-l-1203160.labs.microstrategy.com", "22222")
+    labs = add("labs", "git.example.com", "22222")
     other = add("bitbucket", "git.example.com", "7999")
 
     # Each instance owns value names of its own, derived from its connector name.
-    assert (
-        labs["normal_values"]["GIT_LABS_HOST"] == "tec-l-1203160.labs.microstrategy.com"
-    )
+    assert labs["normal_values"]["GIT_LABS_HOST"] == "git.example.com"
     assert labs["normal_values"]["GIT_LABS_PORT"] == "22222"
     assert labs["secret_values"] == [{"key": "GIT_LABS_KEY", "configured": True}]
     assert other["normal_values"]["GIT_BITBUCKET_HOST"] == "git.example.com"
